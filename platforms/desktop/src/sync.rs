@@ -12,11 +12,12 @@
 //! 绝不静默覆盖：网络失败保留 outbox 下轮重试；S5b 的“合并/覆盖”必须经横幅三选一，
 //! 破坏性选择需二次确认后才经 `SyncHandle` 发命令，引擎结果由主线程回写文档。
 
+use std::collections::BTreeMap;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -24,8 +25,8 @@ use mazha_store::{DocPath, FileSystemProvider, StorageProvider, WatchEvent};
 use mazha_sync::{DeviceId, WorkspaceId};
 use mazha_sync_http::HttpTransport;
 use mazha_sync_local::{
-    ConflictChoice, LocalSyncEngine, LocalSyncStatus, ResolveOutcome, SnapshotChoice,
-    doc_id_from_path, is_syncable_md,
+    ConflictChoice, LocalSyncEngine, LocalSyncStatus, LocalWriteAction, ResolveOutcome,
+    SnapshotChoice, doc_id_from_path, is_syncable_md,
 };
 use mazha_sync_ws::{
     SubscriptionConfig, SubscriptionError, SyncEvent, SyncSubscription, TcpSubscription,
@@ -39,6 +40,29 @@ use crate::token_store::{InMemoryTokenStore, resolve_token};
 pub const SYNC_TOKEN_ENV: &str = "MAZHA_SYNC_TOKEN";
 /// hostname 也不可用时使用的固定设备回退串（仍经 `DeviceId::new` 校验）。
 const DEVICE_FALLBACK: &str = "mazha-device";
+
+/// D110：同步线程与 GPUI 主线程共享的“本轮远端写回”登记表。
+///
+/// 键是同步 `DocId`（工作区相对路径），值是 `provider.write()` 实际写入的 UTF-8 字节。
+/// 用 `std::sync::Mutex` 与 `main.rs` 既有的监听句柄用法一致：只有短临界区的读/写，
+/// 不跨线程持有；watch 事件到达时主线程按 DocId 取走条目并做字节校验。
+pub type SyncWritebacks = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
+/// D110：登记本轮同步写回的字节，供主线程区分“引擎写盘”与“真正的外部修改”。
+///
+/// 每轮**先清空再写入**，避免上一轮的旧条目误伤后续外部编辑；`Remove`（远端删除）不登记，
+/// 仍按 D92 冲突语义处理。锁竞争/毒化时静默跳过：登记表只是优化提示，绝不能阻断同步。
+pub fn record_sync_writebacks(map: &SyncWritebacks, writes: &[LocalWriteAction]) {
+    let Ok(mut guard) = map.lock() else {
+        return;
+    };
+    guard.clear();
+    for write in writes {
+        if let LocalWriteAction::Write { doc_id, bytes } = write {
+            guard.insert(doc_id.to_string(), bytes.clone());
+        }
+    }
+}
 
 /// 同步配置错误：全部转成中文文案给状态栏，绝不 panic。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -750,6 +774,7 @@ pub fn spawn_sync(
     config: SyncConfig,
     provider: Arc<dyn StorageProvider>,
     replies: mpsc::Sender<SyncReply>,
+    writebacks: SyncWritebacks,
 ) -> SyncHandle {
     let (tx, rx) = mpsc::channel::<SyncCommand>();
     // 线程创建失败时也要能回传原因，因此留发送端副本在调用方。
@@ -838,7 +863,10 @@ pub fn spawn_sync(
                     SyncCommand::SyncNow => {
                         let _ = replies.send(SyncReply::Phase(SyncPhase::Running));
                         match engine.sync_once(&mut transport) {
-                            Ok(_) => {
+                            Ok(outcome) => {
+                                // D110：先登记实际写回字节再发回执；watcher 可能早于回执到达，
+                                // 登记表必须在写盘后立即就绪（借用 writes，保留 outcome 供后续诊断扩展）。
+                                record_sync_writebacks(&writebacks, &outcome.writes);
                                 let _ = replies.send(SyncReply::Phase(SyncPhase::Success {
                                     last_cursor: engine.status().last_cursor.get(),
                                 }));
@@ -916,6 +944,96 @@ mod tests {
         fn assert_send<T: Send>() {}
         assert_send::<LocalSyncEngine>();
         assert_send::<HttpTransport>();
+    }
+
+    /// D110：一轮内多个 `Write` 必须按各自 DocId 登记，互不覆盖。
+    #[test]
+    fn record_sync_writebacks_records_every_write() {
+        let map: SyncWritebacks = Arc::new(Mutex::new(BTreeMap::new()));
+        record_sync_writebacks(
+            &map,
+            &[
+                LocalWriteAction::Write {
+                    doc_id: "a.md".into(),
+                    bytes: "甲".as_bytes().to_vec(),
+                },
+                LocalWriteAction::Write {
+                    doc_id: "dir/b.md".into(),
+                    bytes: "乙\n".as_bytes().to_vec(),
+                },
+            ],
+        );
+        let guard = map.lock().unwrap();
+        assert_eq!(guard.get("a.md"), Some(&"甲".as_bytes().to_vec()));
+        assert_eq!(guard.get("dir/b.md"), Some(&"乙\n".as_bytes().to_vec()));
+        assert_eq!(guard.len(), 2);
+    }
+
+    /// D110：`Remove` 不进登记表——远端删除仍由 D92 冲突横幅处理，不自动重载。
+    #[test]
+    fn record_sync_writebacks_ignores_remove() {
+        let map: SyncWritebacks = Arc::new(Mutex::new(BTreeMap::new()));
+        record_sync_writebacks(
+            &map,
+            &[
+                LocalWriteAction::Write {
+                    doc_id: "keep.md".into(),
+                    bytes: b"ok".to_vec(),
+                },
+                LocalWriteAction::Remove {
+                    doc_id: "gone.md".into(),
+                },
+            ],
+        );
+        let guard = map.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert_eq!(guard.get("keep.md"), Some(&b"ok".to_vec()));
+        assert!(!guard.contains_key("gone.md"));
+    }
+
+    /// D110：每轮先 clear，旧条目不能误伤下一轮真正的外部修改。
+    #[test]
+    fn record_sync_writebacks_clears_stale_entries_each_round() {
+        let map: SyncWritebacks = Arc::new(Mutex::new(BTreeMap::new()));
+        record_sync_writebacks(
+            &map,
+            &[
+                LocalWriteAction::Write {
+                    doc_id: "old.md".into(),
+                    bytes: b"old".to_vec(),
+                },
+                LocalWriteAction::Write {
+                    doc_id: "new.md".into(),
+                    bytes: b"old-new".to_vec(),
+                },
+            ],
+        );
+        record_sync_writebacks(
+            &map,
+            &[LocalWriteAction::Write {
+                doc_id: "new.md".into(),
+                bytes: b"fresh".to_vec(),
+            }],
+        );
+        let guard = map.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert!(!guard.contains_key("old.md"));
+        assert_eq!(guard.get("new.md"), Some(&b"fresh".to_vec()));
+    }
+
+    /// D110：本轮没有写回时也必须清空，避免残留条目在后续 watch 事件中被误命中。
+    #[test]
+    fn record_sync_writebacks_empty_round_clears_all() {
+        let map: SyncWritebacks = Arc::new(Mutex::new(BTreeMap::new()));
+        record_sync_writebacks(
+            &map,
+            &[LocalWriteAction::Write {
+                doc_id: "a.md".into(),
+                bytes: b"x".to_vec(),
+            }],
+        );
+        record_sync_writebacks(&map, &[]);
+        assert!(map.lock().unwrap().is_empty());
     }
 
     #[test]

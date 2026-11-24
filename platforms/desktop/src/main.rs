@@ -33,7 +33,7 @@
 use base64::Engine as _;
 use rfd::AsyncFileDialog;
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::ops::Range;
 use std::panic::Location;
@@ -53,8 +53,8 @@ use gpui_kit::*;
 use mazha_core::{
     Align, BlockStyle, BlockTarget, BlockWidgetKind, ColoredRun, DefaultIntentMapper, DisplayPos,
     DocPos, Document, Edit, Highlighter, InlineMark, Intent, IntentMapper, OffsetMap,
-    ProjectedLine, Projection, RunStyle, Selection, TableLine, TableOp, TextRun as DocTextRun,
-    WidgetKind, Workspace, cell_index_at, cell_step,
+    ProjectedLine, Projection, RemotePatch, RunStyle, Selection, TableLine, TableOp,
+    TextRun as DocTextRun, WidgetKind, Workspace, cell_index_at, cell_step,
     commands::{set_block, toggle_inline},
     edit_table, find_all, replace_all_edit, table_cells,
 };
@@ -79,9 +79,9 @@ use settings::{FONT_STEP, Settings, ThemePreference, clamp_font_size, clamp_mono
 // D102：同步线程层与纯函数层；UI 只发命令/收状态，不直接调用 LocalSyncEngine。
 use sync::{
     SYNC_TOKEN_ENV, SyncBanner, SyncBannerAction, SyncBannerKind, SyncChoice, SyncHandle,
-    SyncPhase, SyncReply, SyncSetupError, destructive_choice_confirmation_text, doc_id_for_path,
-    forwardable_watch_event, open_provider, resolve_config_with_diagnostic, spawn_sync,
-    sync_banner, sync_choice_label, sync_status_is_alert, sync_status_text,
+    SyncPhase, SyncReply, SyncSetupError, SyncWritebacks, destructive_choice_confirmation_text,
+    doc_id_for_path, forwardable_watch_event, open_provider, resolve_config_with_diagnostic,
+    spawn_sync, sync_banner, sync_choice_label, sync_status_is_alert, sync_status_text,
 };
 use token_store::{
     TokenStore, TokenStoreError, platform_store, resolve_token, token_error_message, validate_token,
@@ -1136,6 +1136,32 @@ fn classify_watch_event(
                 WatchAction::Batch(vec![removed, created])
             }
         }
+    }
+}
+
+/// D110：一条 watch 分类结果是否命中本轮同步写回（纯函数，便于单测）。
+///
+/// 只有 `Reload` 且磁盘文本字节与登记字节**完全一致**才返回 `true`：字节校验防止旧登记
+/// 条目把真正的外部修改误判为引擎写盘，从而绕过 D92 的冲突横幅语义。
+fn is_remote_writeback_reload(action: &WatchAction, writeback: Option<&[u8]>) -> bool {
+    match action {
+        WatchAction::Reload { text, .. } => writeback == Some(text.as_bytes()),
+        _ => false,
+    }
+}
+
+/// D110：远端补丁应用后重映射光标与选区（纯函数，便于单测）。
+///
+/// 与 `RemotePatch::remap_offset` 共用同一套规则（区间内钳到新插入文本末端），再按
+/// **应用后**的文档长度兜底钳制；调用方必须在 patch 应用后取 `doc.len()` 传入。
+/// IME 组合区间无法可靠跨远端替换保留（组合文本属于旧文本坐标系），因此直接清空。
+fn remap_cursors_for_remote_patch(cursors: &mut [Cursor], patch: &RemotePatch, new_len: usize) {
+    for cursor in cursors {
+        cursor.caret = patch.remap_offset(cursor.caret).min(new_len);
+        cursor.anchor = cursor
+            .anchor
+            .map(|anchor| patch.remap_offset(anchor).min(new_len));
+        cursor.marked = None;
     }
 }
 
@@ -3377,6 +3403,8 @@ struct DocView {
     sync_status: Option<LocalSyncStatus>,
     /// 当前同步线程绑定的工作区根（canonicalize 后）。
     sync_root: Option<PathBuf>,
+    /// D110：与同步线程共享的本轮远端写回字节登记表（按 DocId 索引）。
+    sync_writebacks: Option<SyncWritebacks>,
     /// D109：token 来源的非阻断诊断（平台密钥链不可用/env 回退等）。
     sync_token_diagnostic: Option<String>,
     /// D108：订阅连接状态提示（失败时明确告知已回退周期同步）。
@@ -3546,6 +3574,7 @@ impl DocView {
             },
             sync_status: None,
             sync_root: None,
+            sync_writebacks: None,
             sync_token_diagnostic: None,
             sync_subscription_status: None,
             sync_pending_choice: None,
@@ -6540,6 +6569,7 @@ impl DocView {
         self.sync_handle = None;
         self.sync_rx = None;
         self.sync_root = None;
+        self.sync_writebacks = None;
         self.sync_status = None;
         self.sync_token_diagnostic = None;
         self.sync_subscription_status = None;
@@ -6604,9 +6634,13 @@ impl DocView {
             let _ = self.settings.save();
         }
         let (reply_tx, reply_rx) = mpsc::channel::<SyncReply>();
-        let handle = spawn_sync(config, provider, reply_tx);
+        // D110：共享写回登记表随同步线程重建；一份进线程写盘后登记，一份留主线程查表消费。
+        // 旧的登记表随 `sync_writebacks = None` 释放，避免旧根/旧引擎的残留条目误伤。
+        let writebacks: SyncWritebacks = Arc::new(Mutex::new(BTreeMap::new()));
+        let handle = spawn_sync(config, provider, reply_tx, Arc::clone(&writebacks));
         self.sync_handle = Some(handle);
         self.sync_rx = Some(Arc::new(Mutex::new(reply_rx)));
+        self.sync_writebacks = Some(writebacks);
         self.sync_root = Some(root.to_path_buf());
         self.sync_phase = SyncPhase::Idle { last_cursor: 0 };
         self.poll_sync_replies(cx);
@@ -6981,7 +7015,24 @@ impl DocView {
         let tabs = self.watch_tab_snapshot();
         let action =
             classify_watch_event(&normalized, &root, &tabs, self.active, disk_text.as_deref());
-        self.apply_watch_action(action);
+        // D110：同步线程写盘后可能 watcher 先于 SyncReply（20ms vs 50ms 轮询）到达，
+        // 因此用共享登记表而不是回执消息判定；登记条目**无论是否命中都 remove**，
+        // 避免旧条目残留后把真正的外部修改误命中。字节校验由纯函数统一把关。
+        let writeback = self.sync_writebacks.as_ref().and_then(|map| {
+            let doc_id = doc_id_for_path(&root, normalized.path())?;
+            let Ok(mut guard) = map.lock() else {
+                return None;
+            };
+            guard.remove(&doc_id)
+        });
+        let hit = is_remote_writeback_reload(&action, writeback.as_deref());
+        match action {
+            WatchAction::Reload { target, path, text } if hit => {
+                self.apply_remote_writeback(target, &path, &text);
+            }
+            // 未命中/冲突/删除/重命名/回声一律原封不动走 D92 语义。
+            action => self.apply_watch_action(action),
+        }
         // 回声、刷新树、冲突等所有分支都复用既有刷新逻辑（D72 展开态一并落盘）。
         self.refresh_workspace(cx);
     }
@@ -7062,6 +7113,83 @@ impl DocView {
                     tab.highlighter = None;
                     tab.find = FindState::default();
                     clamp(&mut tab.cursors);
+                }
+            }
+        }
+    }
+
+    /// D110：远端写回命中的增量替换路径（不整体重建 `Document`）。
+    ///
+    /// D92 的 `reload_watch_tab` 用 `Document::new` 整体重建，虽然简单却丢掉 undo/redo 与
+    /// 选区，让 D103 的核心增量 patch 在用户侧完全失效。这里对“本轮引擎写盘”产生的
+    /// `Reload` 改用 `RemotePatch` + `Document::apply_remote_patch`：文本增量替换、已有 undo
+    /// 历史由核心 remap 后保留，光标/选区按同一个 patch 映射。路径没变，绝不动 `self.path`/
+    /// `tabs[i].path`；undo/redo 栈也绝不清空。
+    ///
+    /// `saved_text` 必须同步改成新文本：否则下一次 watcher 再报同一份磁盘内容时，既有
+    /// `classify_modified` 会把它当成“外部修改”而弹 D92 冲突横幅（回声抑制失效）。
+    /// 派生缓存按 `reload_watch_tab` 相同范围失效；删除/读失败一律不走这里。
+    /// `patch` 为 `None`（文本已一致）或应用失败属防御性分支，回退整文档重载，绝不 panic。
+    fn apply_remote_writeback(&mut self, target: WatchTarget, path: &Path, new_text: &str) {
+        // 先取旧文本（拥有 String），避免同时持有 `self` 的可变借用去改文档。
+        let old_text = match target {
+            WatchTarget::Active => self.doc.text(),
+            WatchTarget::Tab(i) => match self.tabs.get(i) {
+                Some(tab) => tab.doc.text(),
+                None => {
+                    self.reload_watch_tab(target, path, new_text);
+                    return;
+                }
+            },
+        };
+        let Some(patch) = RemotePatch::from_texts(&old_text, new_text) else {
+            self.reload_watch_tab(target, path, new_text);
+            return;
+        };
+        let applied = match target {
+            WatchTarget::Active => self.doc.apply_remote_patch(&patch).is_ok(),
+            WatchTarget::Tab(i) => self
+                .tabs
+                .get_mut(i)
+                .map(|tab| tab.doc.apply_remote_patch(&patch).is_ok())
+                .unwrap_or(false),
+        };
+        if !applied {
+            // 过期/错位补丁（理论不应发生）：整文档重载保证内存与磁盘一致。
+            self.reload_watch_tab(target, path, new_text);
+            return;
+        }
+        match target {
+            WatchTarget::Active => {
+                // 必须在 patch 应用后取长度，新文本可能比旧文本长。
+                let len = self.doc.len();
+                remap_cursors_for_remote_patch(&mut self.cursors, &patch, len);
+                self.saved_text = Some(new_text.to_owned());
+                self.external_change = None;
+                self.read_failed = false;
+                self.layout = None;
+                self.highlighter = None;
+                self.find = FindState::default();
+                self.footnote_origin = None;
+                self.scroll_to_source_top = None;
+                self.caret_scroll_key = None;
+                self.content_height = px(0.);
+                self.scroll = gpui::ScrollHandle::new();
+                self.media.clear();
+                self.table_column_widths.clear();
+                self.table_row_heights.clear();
+                self.table_resizing = None;
+            }
+            WatchTarget::Tab(i) => {
+                if let Some(tab) = self.tabs.get_mut(i) {
+                    let len = tab.doc.len();
+                    remap_cursors_for_remote_patch(&mut tab.cursors, &patch, len);
+                    tab.saved_text = Some(new_text.to_owned());
+                    tab.external_change = None;
+                    tab.read_failed = false;
+                    tab.layout = None;
+                    tab.highlighter = None;
+                    tab.find = FindState::default();
                 }
             }
         }
@@ -7224,6 +7352,7 @@ impl Drop for DocView {
         self.sync_handle = None;
         self.sync_rx = None;
         self.sync_root = None;
+        self.sync_writebacks = None;
     }
 }
 
@@ -12459,9 +12588,12 @@ mod tests {
     use super::{
         ExternalBannerAction, ExternalChange, ExternalChangeBanner, ExternalChangeKind,
         NormalizedWatchEvent, WatchAction, WatchTabSnapshot, WatchTarget, classify_watch_event,
-        external_change_banner, external_change_status_text, safe_rename_target, should_block_save,
+        external_change_banner, external_change_status_text, is_remote_writeback_reload,
+        remap_cursors_for_remote_patch, safe_rename_target, should_block_save,
         should_block_save_as, watch_path_inside_root, watch_tab_by_path, watch_target,
     };
+    // D110：远端写回增量路径的纯函数与核心类型（无 GPUI 上下文依赖）。
+    use super::{Cursor, Edit, RemotePatch};
     use super::{decode_data_image, image_resource, point, px, size};
     use gpui_kit::{
         ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat, MenuItem, Resource,
@@ -13875,6 +14007,134 @@ mod tests {
                 text: "new".to_owned(),
             }
         );
+    }
+
+    /// D110：插入时插入点前的光标不变、之后的平移，删除时区间内光标钳到末端；
+    /// anchor 与 caret 走同一套映射，IME `marked` 一律清空。
+    #[test]
+    fn d110_remote_writeback_remaps_cursors_on_insert_and_delete() {
+        let insert = RemotePatch::from_texts("abc", "abXYZc").unwrap();
+        let mut cursors = vec![
+            Cursor {
+                caret: 2,
+                anchor: None,
+                marked: Some(1..2),
+            },
+            Cursor {
+                caret: 3,
+                anchor: Some(1),
+                marked: None,
+            },
+        ];
+        remap_cursors_for_remote_patch(&mut cursors, &insert, "abXYZc".len());
+        assert_eq!(cursors[0].caret, 2);
+        assert_eq!(cursors[0].anchor, None);
+        assert!(cursors[0].marked.is_none());
+        assert_eq!(cursors[1].caret, 6);
+        assert_eq!(cursors[1].anchor, Some(1));
+
+        let delete = RemotePatch::from_texts("abXYZc", "abc").unwrap();
+        let mut cursors = vec![
+            Cursor {
+                caret: 4,
+                anchor: Some(5),
+                marked: Some(3..4),
+            },
+            Cursor {
+                caret: 6,
+                anchor: Some(2),
+                marked: None,
+            },
+        ];
+        remap_cursors_for_remote_patch(&mut cursors, &delete, 3);
+        assert_eq!(cursors[0].caret, 2);
+        assert_eq!(cursors[0].anchor, Some(2));
+        assert!(cursors[0].marked.is_none());
+        assert_eq!(cursors[1].caret, 3);
+        assert_eq!(cursors[1].anchor, Some(2));
+    }
+
+    /// D110：CJK/emoji 补丁必须停在字符边界，映射后的光标/anchor 不能切进多字节字符。
+    #[test]
+    fn d110_remote_writeback_remap_keeps_cjk_and_emoji_boundaries() {
+        let new_text = "你好🌿世界";
+        let patch = RemotePatch::from_texts("你好世界", new_text).unwrap();
+        assert_eq!(patch.range, 6..6);
+        assert_eq!(patch.text, "🌿");
+        let mut cursors = vec![
+            Cursor {
+                caret: 3,
+                anchor: None,
+                marked: None,
+            },
+            Cursor {
+                caret: 6,
+                anchor: Some(3),
+                marked: Some(4..6),
+            },
+            Cursor {
+                caret: 9,
+                anchor: None,
+                marked: None,
+            },
+        ];
+        remap_cursors_for_remote_patch(&mut cursors, &patch, new_text.len());
+        assert_eq!(cursors[0].caret, 3);
+        // 插入点上的光标（offset == range.start）按核心契约保持原位，不随插入文本后移。
+        assert_eq!(cursors[1].caret, 6);
+        assert_eq!(cursors[1].anchor, Some(3));
+        assert!(cursors[1].marked.is_none());
+        assert_eq!(cursors[2].caret, 13);
+        for cursor in &cursors {
+            assert!(new_text.is_char_boundary(cursor.caret));
+            if let Some(anchor) = cursor.anchor {
+                assert!(new_text.is_char_boundary(anchor));
+            }
+        }
+    }
+
+    /// D110：本地编辑产生的 undo 历史在远端 patch 后仍可撤销（核心 remap 生效）。
+    #[test]
+    fn d110_remote_writeback_preserves_local_undo_history() {
+        let mut doc = Document::new("你好世界");
+        doc.apply(Edit::Insert {
+            at: 12,
+            text: "！".into(),
+        })
+        .unwrap();
+        assert_eq!(doc.text(), "你好世界！");
+        let patch = RemotePatch::from_texts(&doc.text(), "远端：你好世界！").unwrap();
+        doc.apply_remote_patch(&patch).unwrap();
+        assert_eq!(doc.text(), "远端：你好世界！");
+        assert!(doc.can_undo());
+        assert!(doc.undo().is_some());
+        assert_eq!(doc.text(), "远端：你好世界");
+    }
+
+    /// D110：登记字节与磁盘文本不一致（旧条目/外部修改）时分类仍走原 `Reload` 判定，
+    /// 但不会被增量路径命中；脏标签的 `Conflict` 即使字节相同也绝不命中。
+    #[test]
+    fn d110_writeback_byte_mismatch_keeps_d92_semantics() {
+        let root = Path::new("/ws");
+        let clean = ws_tab("/ws/a.md", "old", Some("old"));
+        let action = classify_watch_event(&ws_modified("/ws/a.md"), root, &[clean], 0, Some("new"));
+        assert_eq!(
+            action,
+            WatchAction::Reload {
+                target: WatchTarget::Active,
+                path: PathBuf::from("/ws/a.md"),
+                text: "new".to_owned(),
+            }
+        );
+        assert!(!is_remote_writeback_reload(&action, None));
+        assert!(!is_remote_writeback_reload(&action, Some(&b"stale"[..])));
+        assert!(is_remote_writeback_reload(&action, Some(&b"new"[..])));
+
+        let dirty = ws_tab("/ws/a.md", "local", Some("old"));
+        let conflict =
+            classify_watch_event(&ws_modified("/ws/a.md"), root, &[dirty], 0, Some("new"));
+        assert!(matches!(conflict, WatchAction::Conflict { .. }));
+        assert!(!is_remote_writeback_reload(&conflict, Some(&b"new"[..])));
     }
 
     /// 脏标签的外部修改：绝不自动重载，挂冲突横幅并带上磁盘文本供用户二选一。
