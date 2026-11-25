@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use mazha_cloud_api::{Asset, content_etag};
+use mazha_cloud_api::{Asset, ShareLink, content_etag};
 
 use crate::error::{CloudError, Result};
 use crate::model::{
@@ -117,6 +117,18 @@ pub trait CloudStore: Send + Sync {
     /// 覆盖附件的引用计数；由导入逻辑按去重后的引用者数量计算。
     fn set_asset_ref_count(&self, hash: &str, count: u64) -> Result<()>;
 
+    /// 入库文档分享链接；只接受已经算好的 token_hash，重复哈希返回冲突。
+    fn insert_share(&self, share: &ShareLink) -> Result<()>;
+    /// 按 token_hash 查分享链接；未知哈希返回 `None`，不泄露是否存在。
+    fn share_by_hash(&self, token_hash: &str) -> Result<Option<ShareLink>>;
+    /// 列出某文档的分享链接；按 token_hash 字典序返回，保证结果确定可比对。
+    fn list_shares(&self, doc_uuid: &str) -> Result<Vec<ShareLink>>;
+    /// 撤销分享：`doc_uuid` 必须与 token 所属文档一致，否则按不存在处理；
+    /// 已撤销时幂等成功且不覆盖原有撤销时间。
+    fn revoke_share(&self, doc_uuid: &str, token_hash: &str, now: i64) -> Result<()>;
+    /// 浏览计数加一；链接不存在时静默忽略，避免撤销竞态把访问变成错误。
+    fn increment_share_view(&self, token_hash: &str) -> Result<()>;
+
     /// 追加审计条目；实现层不接收 token。
     fn append_audit(&self, entry: &AuditEntry) -> Result<()>;
     /// 取最近若干条审计（最新在前）。
@@ -181,6 +193,8 @@ struct MemoryState {
 pub struct InMemoryCloudStore {
     /// 状态被 Mutex 包住，写操作（含防环检查）在同一临界区内完成。
     state: Mutex<MemoryState>,
+    /// token_hash → 分享链接；单独一把锁，撤销/计数无需阻塞文档元数据操作。
+    shares: Mutex<HashMap<String, ShareLink>>,
 }
 
 impl Default for InMemoryCloudStore {
@@ -194,6 +208,7 @@ impl InMemoryCloudStore {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(MemoryState::default()),
+            shares: Mutex::new(HashMap::new()),
         }
     }
 
@@ -202,6 +217,13 @@ impl InMemoryCloudStore {
         self.state
             .lock()
             .map_err(|_| CloudError::Storage("内存存储锁已中毒".to_owned()))
+    }
+
+    /// 加锁分享表；锁中毒转换与主状态锁保持同一策略。
+    fn lock_shares(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, ShareLink>>> {
+        self.shares
+            .lock()
+            .map_err(|_| CloudError::Storage("内存分享存储锁已中毒".to_owned()))
     }
 }
 
@@ -684,6 +706,59 @@ impl CloudStore for InMemoryCloudStore {
         Ok(())
     }
 
+    fn insert_share(&self, share: &ShareLink) -> Result<()> {
+        let mut shares = self.lock_shares()?;
+        // 判重与插入必须在同一临界区，否则并发请求会各自通过检查再互相覆盖。
+        if shares.contains_key(&share.token_hash) {
+            return Err(CloudError::Conflict("分享链接已存在".to_owned()));
+        }
+        shares.insert(share.token_hash.clone(), share.clone());
+        Ok(())
+    }
+
+    fn share_by_hash(&self, token_hash: &str) -> Result<Option<ShareLink>> {
+        Ok(self.lock_shares()?.get(token_hash).cloned())
+    }
+
+    fn list_shares(&self, doc_uuid: &str) -> Result<Vec<ShareLink>> {
+        let shares = self.lock_shares()?;
+        let mut found: Vec<ShareLink> = shares
+            .values()
+            .filter(|share| share.doc_uuid.as_str() == doc_uuid)
+            .cloned()
+            .collect();
+        // HashMap 迭代顺序不稳定，列表按 token_hash 排序后再交给调用方。
+        found.sort_by(|left, right| left.token_hash.cmp(&right.token_hash));
+        Ok(found)
+    }
+
+    fn revoke_share(&self, doc_uuid: &str, token_hash: &str, now: i64) -> Result<()> {
+        let mut shares = self.lock_shares()?;
+        let saved = shares.get(token_hash).ok_or(CloudError::NotFound)?;
+        // token_hash 是全局键，撤销入口却带 doc_uuid：不匹配时按不存在处理，
+        // 否则持有另一文档哈希的调用方能撤销别人的链接。
+        if saved.doc_uuid.as_str() != doc_uuid {
+            return Err(CloudError::NotFound);
+        }
+        if saved.revoked_at.is_some() {
+            // 重复撤销保留首次时间：审计与幂等回放都依赖这个时间点不变。
+            return Ok(());
+        }
+        let mut updated = saved.clone();
+        updated.revoked_at = Some(now);
+        shares.insert(token_hash.to_owned(), updated);
+        Ok(())
+    }
+
+    fn increment_share_view(&self, token_hash: &str) -> Result<()> {
+        let mut shares = self.lock_shares()?;
+        // 访客打开页面与管理员撤销可能并发，链接消失时这是正常竞态而非错误。
+        if let Some(share) = shares.get_mut(token_hash) {
+            share.view_count = share.view_count.saturating_add(1);
+        }
+        Ok(())
+    }
+
     fn append_audit(&self, entry: &AuditEntry) -> Result<()> {
         self.lock()?.audits.push(entry.clone());
         Ok(())
@@ -739,5 +814,140 @@ impl MemoryState {
                     .get(&(space_id.to_owned(), user_id.to_owned()))
                     .copied()
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CloudStore, InMemoryCloudStore};
+    use crate::error::CloudError;
+    use mazha_cloud_api::{DocUuid, ShareLink, SharePermission, UserId};
+
+    /// 构造测试用分享链接；哈希取可读短串，只用于验证查找与排序。
+    fn share(hash: &str, doc: &str, view_count: u64) -> ShareLink {
+        ShareLink {
+            token_hash: hash.to_owned(),
+            doc_uuid: DocUuid::new(doc).expect("测试文档 UUID 应合法"),
+            permission: SharePermission::View,
+            password_hash: None,
+            expires_at: None,
+            revoked_at: None,
+            view_count,
+            created_by: UserId::new("用户-1").expect("测试用户 ID 应合法"),
+        }
+    }
+
+    /// 插入后按哈希可读回，列表只含目标文档且按哈希字典序。
+    #[test]
+    fn share_insert_lookup_and_list() {
+        let store = InMemoryCloudStore::new();
+        let first = share("hash-b", "文档-甲", 0);
+        let second = share("hash-a", "文档-甲", 0);
+        let other = share("hash-c", "文档-乙", 0);
+        for link in [&first, &second, &other] {
+            store.insert_share(link).expect("插入应成功");
+        }
+
+        assert_eq!(store.share_by_hash("hash-b").unwrap(), Some(first));
+        assert_eq!(store.share_by_hash("hash-a").unwrap(), Some(second.clone()));
+        let listed = store.list_shares("文档-甲").unwrap();
+        assert_eq!(listed, vec![second, share("hash-b", "文档-甲", 0)]);
+        assert_eq!(store.list_shares("文档-不存在").unwrap(), Vec::new());
+    }
+
+    /// 重复 token_hash 返回冲突，且原记录不被覆盖。
+    #[test]
+    fn share_duplicate_hash_conflicts() {
+        let store = InMemoryCloudStore::new();
+        store
+            .insert_share(&share("hash-a", "文档-甲", 0))
+            .expect("首次插入应成功");
+        let duplicate = share("hash-a", "文档-乙", 7);
+        assert!(matches!(
+            store.insert_share(&duplicate),
+            Err(CloudError::Conflict(_))
+        ));
+        let saved = store
+            .share_by_hash("hash-a")
+            .unwrap()
+            .expect("原记录应存在");
+        assert_eq!(saved.doc_uuid.as_str(), "文档-甲");
+        assert_eq!(saved.view_count, 0);
+    }
+
+    /// 撤销幂等且不覆盖时间；跨文档撤销按不存在处理。
+    #[test]
+    fn share_revoke_is_idempotent_and_scoped_to_doc() {
+        let store = InMemoryCloudStore::new();
+        store
+            .insert_share(&share("hash-a", "文档-甲", 0))
+            .expect("插入应成功");
+
+        assert!(matches!(
+            store.revoke_share("文档-乙", "hash-a", 100),
+            Err(CloudError::NotFound)
+        ));
+        assert!(
+            store
+                .share_by_hash("hash-a")
+                .unwrap()
+                .expect("跨文档撤销不得改动链接")
+                .revoked_at
+                .is_none()
+        );
+
+        store
+            .revoke_share("文档-甲", "hash-a", 200)
+            .expect("首次撤销应成功");
+        store
+            .revoke_share("文档-甲", "hash-a", 999)
+            .expect("重复撤销应幂等成功");
+        assert_eq!(
+            store
+                .share_by_hash("hash-a")
+                .unwrap()
+                .expect("撤销后仍可查到记录")
+                .revoked_at,
+            Some(200)
+        );
+    }
+
+    /// 浏览计数逐次加一，饱和而不溢出。
+    #[test]
+    fn share_increment_view_count() {
+        let store = InMemoryCloudStore::new();
+        store
+            .insert_share(&share("hash-a", "文档-甲", 1))
+            .expect("插入应成功");
+        store.increment_share_view("hash-a").unwrap();
+        store.increment_share_view("hash-a").unwrap();
+        assert_eq!(
+            store
+                .share_by_hash("hash-a")
+                .unwrap()
+                .expect("链接应存在")
+                .view_count,
+            3
+        );
+
+        let saturated = share("hash-max", "文档-甲", u64::MAX);
+        store.insert_share(&saturated).unwrap();
+        store.increment_share_view("hash-max").unwrap();
+        assert_eq!(store.share_by_hash("hash-max").unwrap(), Some(saturated));
+    }
+
+    /// 未知哈希的查询返回 `None`，撤销返回 `NotFound`，计数静默忽略。
+    #[test]
+    fn share_missing_hash_is_noop() {
+        let store = InMemoryCloudStore::new();
+        assert_eq!(store.share_by_hash("不存在").unwrap(), None);
+        assert!(matches!(
+            store.revoke_share("文档-甲", "不存在", 1),
+            Err(CloudError::NotFound)
+        ));
+        store
+            .increment_share_view("不存在")
+            .expect("计数缺失应静默成功");
+        assert_eq!(store.list_shares("文档-甲").unwrap(), Vec::new());
     }
 }

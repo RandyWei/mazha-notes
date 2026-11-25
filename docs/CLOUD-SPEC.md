@@ -195,6 +195,15 @@ N1 实时多人光标/选区协作；N2 组织/团队/审批流；N3 首版云�
 
 ## 6. 分享契约（仅文档级、实时、只读）
 
+### 6.1 C4 wire 冻结（D134）
+
+- **管理路由**：`POST /api/v1/docs/{uuid}/shares` 用 `CreateShareRequest{password?, expires_at?}`（权限固定 `view`、目标固定该 `doc_uuid`，都不进请求体），返回 `CreatedShare{link: ShareLink, token: String}`——**明文 token 仅在创建响应出现一次**；`GET /api/v1/docs/{uuid}/shares` 返回 `{"shares": [ShareLink...]}`（列表不含明文）；`DELETE /api/v1/docs/{uuid}/shares?token_hash=<hash>` 用哈希撤销。两条写路由要求 `Idempotency-Key`，分享至少 Editor 角色，服务端强制。
+- **token**：服务端 `OsRng` 生成 32 字节随机数 → 64 位小写十六进制（URL 安全，≥128 bit），服务端只存 `token_hash = sha256(token)` 十六进制；`ShareToken::new` 校验入站 token（22–256 URL 安全字符），未知 token 一律 404，不泄露是否存在。
+- **密码与有效期**：`password` 用 `auth::hash_password`（Argon2id）落库；`expires_at` 必须是未来 Unix 秒。`GET /s/{token}` 有密码且 cookie 无效时返回只读密码表单；`POST /s/{token}` 以 `application/x-www-form-urlencoded` 提交 `password`，验证通过写 `HttpOnly; SameSite=Strict; Path=/s/{token}` cookie，值为 `token_hash.SHA256(secret‖token_hash‖password_hash)`。cookie 无独立有效期：每次请求查库判断撤销/过期/改密，撤销或过期立即返回 `410 Gone`。
+- **只读页**：`GET /s/{token}` 每次从服务端 `stored_body` + `rebuild_doc` 读该 `doc_uuid` 当前合并文本渲染，**不缓存正文、不绑定 revision**；`mazha-export::to_html` 结果经 `ammonia` 白名单净化（仅保留排版标签、URL scheme 限 `http/https/mailto/相对路径`，链接自动 `rel=noopener noreferrer`），响应头强制 `Content-Security-Policy`（`default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:`）、`X-Robots-Tag: noindex, nofollow`、`Cache-Control: private, no-store, max-age=0`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`。正文片段禁止脚本与内联事件，离线未同步保存不会反映。
+- **存储**：PG 迁移 `003_shares.sql` 只增不删；`CloudStore` 增 `insert_share` / `share_by_hash` / `list_shares` / `revoke_share` / `increment_share_view`；`CloudError::Gone` 映射 410。`Config.share_secret` 来自 `MAZHA_CLOUD_SHARE_SECRET`，缺省进程内随机（重启使旧 cookie 失效），不写日志/设置文件。
+- **边界**：不存在整库分享、不存在按 revision 生成链接的入口；恢复回收站文档保留 `doc_uuid` 与原分享链接（C10）。
+
 1. 目标类型只有 `doc_uuid`；`ShareLink` **不含 `space_id` 目标**；不做整库分享，不做固定 revision 分享（D124 / D129 / N7 / N10）。
 2. token 高熵 ≥ 128 bit，服务端只存哈希；权限固定 `view`；密码可选；支持有效期与撤销。
 3. **实时语义**：每次请求 `/s/{token}` 都从服务端读取该 `doc_uuid` 的当前合并结果。任一端保存并**成功同步到云端**后，访客下一次请求即显示最新内容；**离线尚未同步的本地保存不会即时反映**，需在产品文案中说明。

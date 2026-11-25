@@ -310,7 +310,7 @@ bash scripts/verify-local-only.sh
 
 ### C7 文档级实时分享（重点）
 
-> 阶段：**后续阶段待验（C4 分享 + 服务端只读页）**
+> 阶段：**C4 已完成（0.1.140，服务端只读页 + 分享 CRUD；真实 HTTP E2E 51 项全过；桌面/移动/Web UI 接入仍待 C6/Phase 6/C4-Web）**
 
 **怎么制造**
 

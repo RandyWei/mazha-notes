@@ -3,7 +3,7 @@
 //! 迁移只增不删、幂等执行；正文帧字段是 bytea，为 C2 内容协议预留。
 //! 角色、防环、搜索过滤在应用层完成，SQL 只负责持久化与索引查询。
 
-use mazha_cloud_api::{Asset, SpaceId, content_etag};
+use mazha_cloud_api::{Asset, DocUuid, ShareLink, SharePermission, SpaceId, UserId, content_etag};
 use postgres::error::SqlState;
 use postgres::types::Json;
 use postgres::{Client, NoTls, Row};
@@ -43,6 +43,8 @@ impl PgStore {
         transaction.batch_execute(include_str!("../migrations/001_init.sql"))?;
         // 002 同样用 IF NOT EXISTS + ON CONFLICT，升级安装与全新安装都走同一路径。
         transaction.batch_execute(include_str!("../migrations/002_assets.sql"))?;
+        // 003 依然只增不删：建表/建索引都带 IF NOT EXISTS，版本登记 ON CONFLICT，重复迁移幂等。
+        transaction.batch_execute(include_str!("../migrations/003_shares.sql"))?;
         transaction.commit()?;
         Ok(())
     }
@@ -211,6 +213,28 @@ fn encode_frames(frames: &[Vec<u8>]) -> Result<Vec<u8>> {
 fn decode_frames(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     bincode::deserialize(bytes)
         .map_err(|error| CloudError::Storage(format!("正文帧解码失败：{error}")))
+}
+
+/// 行 → 文档分享链接；权限只允许冻结的 `view`，其余值当存储错误处理。
+fn share_from_row(row: &Row) -> Result<ShareLink> {
+    let permission = row.get::<_, String>("permission");
+    if permission != SharePermission::View.as_str() {
+        // 不猜测未知权限的含义：错误提升为存储错误，避免脏数据被当成可访问的 view。
+        return Err(CloudError::Storage(format!(
+            "分享权限 {permission} 无法识别"
+        )));
+    }
+    Ok(ShareLink {
+        token_hash: row.get("token_hash"),
+        doc_uuid: DocUuid::new(row.get::<_, String>("doc_uuid"))?,
+        permission: SharePermission::View,
+        password_hash: row.get("password_hash"),
+        expires_at: row.get("expires_at"),
+        revoked_at: row.get("revoked_at"),
+        // BIGINT 读出为 i64；负数是脏数据，退化为 0 而不是变成巨大无符号数。
+        view_count: u64::try_from(row.get::<_, i64>("view_count")).unwrap_or(0),
+        created_by: UserId::new(row.get::<_, String>("created_by"))?,
+    })
 }
 
 /// 行 → 审计条目。
@@ -870,6 +894,83 @@ impl CloudStore for PgStore {
             &[&hash, &(i64::try_from(count).unwrap_or(i64::MAX))],
         )?;
         require_rows(rows)
+    }
+
+    fn insert_share(&self, share: &ShareLink) -> Result<()> {
+        let mut client = self.lock()?;
+        client
+            .execute(
+                "INSERT INTO shares (token_hash, doc_uuid, permission, password_hash,
+                    expires_at, revoked_at, view_count, created_by)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    &share.token_hash,
+                    &share.doc_uuid.as_str(),
+                    &share.permission.as_str(),
+                    &share.password_hash,
+                    &share.expires_at,
+                    &share.revoked_at,
+                    &(i64::try_from(share.view_count).unwrap_or(i64::MAX)),
+                    &share.created_by.as_str(),
+                ],
+            )
+            // token_hash 是主键：重复创建返回 409，外键缺失（文档/用户）返回 404。
+            .map_err(|error| map_write_error(error, "分享链接已存在"))?;
+        Ok(())
+    }
+
+    fn share_by_hash(&self, token_hash: &str) -> Result<Option<ShareLink>> {
+        let mut client = self.lock()?;
+        client
+            .query_opt("SELECT * FROM shares WHERE token_hash = $1", &[&token_hash])?
+            .as_ref()
+            .map(share_from_row)
+            .transpose()
+    }
+
+    fn list_shares(&self, doc_uuid: &str) -> Result<Vec<ShareLink>> {
+        let mut client = self.lock()?;
+        client
+            .query(
+                "SELECT * FROM shares WHERE doc_uuid = $1 ORDER BY token_hash",
+                &[&doc_uuid],
+            )?
+            .iter()
+            .map(share_from_row)
+            .collect()
+    }
+
+    fn revoke_share(&self, doc_uuid: &str, token_hash: &str, now: i64) -> Result<()> {
+        let mut client = self.lock()?;
+        let rows = client.execute(
+            "UPDATE shares SET revoked_at = $1
+             WHERE token_hash = $2 AND doc_uuid = $3 AND revoked_at IS NULL",
+            &[&now, &token_hash, &doc_uuid],
+        )?;
+        if rows > 0 {
+            return Ok(());
+        }
+        // 零行有两类原因：已撤销（幂等成功）或哈希不存在/不属于该文档（NotFound）。
+        // 再查一次限定 doc_uuid，既保留重复撤销的幂等，也挡住跨文档撤销。
+        let existing = client.query_opt(
+            "SELECT 1 FROM shares WHERE token_hash = $1 AND doc_uuid = $2",
+            &[&token_hash, &doc_uuid],
+        )?;
+        if existing.is_some() {
+            Ok(())
+        } else {
+            Err(CloudError::NotFound)
+        }
+    }
+
+    fn increment_share_view(&self, token_hash: &str) -> Result<()> {
+        let mut client = self.lock()?;
+        // 不加 RETURNING 也不检查行数：撤销与浏览计数并发时，链接消失属于正常竞态。
+        client.execute(
+            "UPDATE shares SET view_count = view_count + 1 WHERE token_hash = $1",
+            &[&token_hash],
+        )?;
+        Ok(())
     }
 
     fn append_audit(&self, entry: &AuditEntry) -> Result<()> {

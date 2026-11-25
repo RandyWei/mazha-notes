@@ -23,6 +23,9 @@ pub enum CloudError {
     /// 资源不存在。
     #[error("资源不存在")]
     NotFound,
+    /// 资源曾经存在但已失效（分享撤销/过期）；与未知资源区分，按契约返回 410。
+    #[error("分享已失效：{0}")]
+    Gone(String),
     /// 冲突，如重复 slug、把文件夹移动到自身子树。
     #[error("冲突：{0}")]
     Conflict(String),
@@ -49,6 +52,7 @@ impl CloudError {
             Self::Unauthorized => 401,
             Self::Forbidden => 403,
             Self::NotFound => 404,
+            Self::Gone(_) => 410,
             Self::Conflict(_) => 409,
             Self::TooLarge(_) => 413,
             Self::TooManyRequests(_) => 429,
@@ -65,6 +69,7 @@ impl CloudError {
             Self::Unauthorized => "unauthorized",
             Self::Forbidden => "forbidden",
             Self::NotFound => "not_found",
+            Self::Gone(_) => "gone",
             Self::Conflict(_) => "conflict",
             Self::TooLarge(_) => "too_large",
             Self::TooManyRequests(_) => "too_many_requests",

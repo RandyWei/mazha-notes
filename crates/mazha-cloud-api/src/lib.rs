@@ -14,6 +14,7 @@ pub mod folder;
 pub mod id;
 pub mod import_export;
 pub mod model;
+pub mod shares;
 
 // 扁平重导出，方便服务端与客户端只依赖一个 crate 路径即可使用冻结契约。
 pub use client::{
@@ -43,3 +44,4 @@ pub use model::{
     DeletedEntity, DocBody, Document, Folder, InstanceConfig, KnowledgeBase, LocalAccount,
     Revision, RunMode, ShareLink, SharePermission, SpaceRole, Trash, Visibility,
 };
+pub use shares::{CreatedShare, hash_share_token, validate_share_request};
