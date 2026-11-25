@@ -3,7 +3,9 @@
 //! 迁移只增不删、幂等执行；正文帧字段是 bytea，为 C2 内容协议预留。
 //! 角色、防环、搜索过滤在应用层完成，SQL 只负责持久化与索引查询。
 
-use mazha_cloud_api::{Asset, DocUuid, ShareLink, SharePermission, SpaceId, UserId, content_etag};
+use mazha_cloud_api::{
+    Asset, DocUuid, Revision, ShareLink, SharePermission, SpaceId, UserId, content_etag,
+};
 use postgres::error::SqlState;
 use postgres::types::Json;
 use postgres::{Client, NoTls, Row};
@@ -12,7 +14,7 @@ use std::sync::Mutex;
 use crate::error::{CloudError, Result};
 use crate::model::{
     AccountStatus, AuditEntry, Credential, CredentialKind, DeviceAuthorization, Document, Folder,
-    IdempotencyRecord, KnowledgeBase, LocalAccount, SpaceRole, TrashEntry,
+    IdempotencyRecord, KnowledgeBase, LocalAccount, SpaceRole, TrashEntry, UsageCounts,
 };
 use crate::store::CloudStore;
 
@@ -45,6 +47,8 @@ impl PgStore {
         transaction.batch_execute(include_str!("../migrations/002_assets.sql"))?;
         // 003 依然只增不删：建表/建索引都带 IF NOT EXISTS，版本登记 ON CONFLICT，重复迁移幂等。
         transaction.batch_execute(include_str!("../migrations/003_shares.sql"))?;
+        // 004 接 C5 历史与清理索引：同样只用 IF NOT EXISTS + ON CONFLICT，重复迁移幂等。
+        transaction.batch_execute(include_str!("../migrations/004_history.sql"))?;
         transaction.commit()?;
         Ok(())
     }
@@ -248,6 +252,36 @@ fn audit_from_row(row: &Row) -> AuditEntry {
         ip: row.get("ip"),
         user_agent: row.get("user_agent"),
     }
+}
+
+/// 行 → 历史快照；`size_bytes` 只用于摘要统计，快照本体按原始字节返回。
+fn revision_from_row(row: &Row) -> Result<Revision> {
+    Ok(Revision {
+        revision_id: row.get("revision_id"),
+        doc_uuid: DocUuid::new(row.get::<_, String>("doc_uuid"))?,
+        snapshot: row.get("snapshot"),
+        author: UserId::new(row.get::<_, String>("author"))?,
+        created_at: row.get("created_at"),
+        summary: row.get("summary"),
+    })
+}
+
+/// 行 → 回收站条目；snapshot 是 JSONB，直接交给调用方还原实体。
+fn trash_from_row(row: &Row) -> Result<TrashEntry> {
+    Ok(TrashEntry {
+        trash_id: row.get("trash_id"),
+        entity_type: row.get("entity_type"),
+        entity_id: row.get("entity_id"),
+        snapshot: row.get("snapshot"),
+        deleted_by: row.get("deleted_by"),
+        deleted_at: row.get("deleted_at"),
+        purge_after: row.get("purge_after"),
+    })
+}
+
+/// 把 COUNT/SUM 的 i64 宽化为 u64；脏数据出现负数时按 0 处理，避免变成巨大配额。
+fn nonnegative_u64(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
 }
 
 impl CloudStore for PgStore {
@@ -1022,6 +1056,200 @@ impl CloudStore for PgStore {
             ],
         )?;
         Ok(())
+    }
+
+    fn insert_revision(&self, revision: &Revision) -> Result<()> {
+        let mut client = self.lock()?;
+        // size_bytes 从内存里的快照长度推导：调用方不需要也无法伪造摘要大小。
+        client
+            .execute(
+                "INSERT INTO revisions (revision_id, doc_uuid, author, created_at, summary,
+                    snapshot, size_bytes)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                &[
+                    &revision.revision_id,
+                    &revision.doc_uuid.as_str(),
+                    &revision.author.as_str(),
+                    &revision.created_at,
+                    &revision.summary,
+                    &revision.snapshot,
+                    &i64::try_from(revision.snapshot.len()).unwrap_or(i64::MAX),
+                ],
+            )
+            // revision_id 是主键（重复 409），doc_uuid 外键缺失按 404 处理。
+            .map_err(|error| map_write_error(error, "历史快照 ID 已存在"))?;
+        Ok(())
+    }
+
+    fn revision_by_id(&self, doc_uuid: &str, revision_id: &str) -> Result<Option<Revision>> {
+        let mut client = self.lock()?;
+        // doc_uuid 与 revision_id 同时进 WHERE：持有另一文档的 ID 不能读到别人的快照。
+        client
+            .query_opt(
+                "SELECT revision_id, doc_uuid, author, created_at, summary, snapshot
+                 FROM revisions WHERE doc_uuid = $1 AND revision_id = $2",
+                &[&doc_uuid, &revision_id],
+            )?
+            .as_ref()
+            .map(revision_from_row)
+            .transpose()
+    }
+
+    fn list_revisions(&self, doc_uuid: &str) -> Result<Vec<Revision>> {
+        let mut client = self.lock()?;
+        client
+            .query(
+                "SELECT revision_id, doc_uuid, author, created_at, summary, snapshot
+                 FROM revisions WHERE doc_uuid = $1
+                 ORDER BY created_at DESC, revision_id DESC",
+                &[&doc_uuid],
+            )?
+            .iter()
+            .map(revision_from_row)
+            .collect()
+    }
+
+    fn delete_revision(&self, doc_uuid: &str, revision_id: &str) -> Result<()> {
+        let mut client = self.lock()?;
+        // 同时限定两个键；不存在或属于其他文档都是 0 行，按幂等成功处理。
+        client.execute(
+            "DELETE FROM revisions WHERE doc_uuid = $1 AND revision_id = $2",
+            &[&doc_uuid, &revision_id],
+        )?;
+        Ok(())
+    }
+
+    fn count_revisions(&self, doc_uuid: &str) -> Result<u64> {
+        let mut client = self.lock()?;
+        let count: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM revisions WHERE doc_uuid = $1",
+                &[&doc_uuid],
+            )?
+            .get(0);
+        Ok(nonnegative_u64(count))
+    }
+
+    fn list_trash(&self, space: Option<&str>, limit: usize) -> Result<Vec<TrashEntry>> {
+        let mut client = self.lock()?;
+        // trash 表没有 space 列，用 entity_id 左连接文档：未指定 space 时孤儿条目仍可列举，
+        // 指定 space 时只保留仍属于该空间的条目，避免回收站泄露其他空间的存在性。
+        let base = "FROM trash t LEFT JOIN documents d
+                        ON d.doc_uuid = t.entity_id AND t.entity_type = 'document'
+                    WHERE ($1::text IS NULL OR d.space_id = $1)";
+        let ordering = "ORDER BY t.deleted_at DESC, t.trash_id DESC";
+        let rows = if limit == 0 {
+            let sql = format!("SELECT t.* {base} {ordering}");
+            client.query(sql.as_str(), &[&space])?
+        } else {
+            let sql = format!("SELECT t.* {base} {ordering} LIMIT $2");
+            client.query(
+                sql.as_str(),
+                &[&space, &i64::try_from(limit).unwrap_or(i64::MAX)],
+            )?
+        };
+        rows.iter().map(trash_from_row).collect()
+    }
+
+    fn trash_by_id(&self, trash_id: &str) -> Result<Option<TrashEntry>> {
+        let mut client = self.lock()?;
+        client
+            .query_opt("SELECT * FROM trash WHERE trash_id = $1", &[&trash_id])?
+            .as_ref()
+            .map(trash_from_row)
+            .transpose()
+    }
+
+    fn delete_trash(&self, trash_id: &str) -> Result<()> {
+        let mut client = self.lock()?;
+        client.execute("DELETE FROM trash WHERE trash_id = $1", &[&trash_id])?;
+        Ok(())
+    }
+
+    fn visible_documents(&self, user_id: &str, space: Option<&str>) -> Result<Vec<Document>> {
+        let mut client = self.lock()?;
+        // 权限过滤写在 SQL 里：owner 或 space_members 成员才可见，公开可见性不放宽角色。
+        // `$2::text IS NULL` 表示不收窄；指定 space 时仍走同一套角色谓词。
+        client
+            .query(
+                "SELECT d.* FROM documents d
+                 WHERE d.deleted_at IS NULL
+                   AND ($2::text IS NULL OR d.space_id = $2)
+                   AND (EXISTS (SELECT 1 FROM spaces s
+                                WHERE s.space_id = d.space_id AND s.owner_user_id = $1)
+                        OR EXISTS (SELECT 1 FROM space_members m
+                                   WHERE m.space_id = d.space_id AND m.user_id = $1))
+                 ORDER BY d.doc_uuid",
+                &[&user_id, &space],
+            )?
+            .iter()
+            .map(document_from_row)
+            .collect()
+    }
+
+    fn count_documents_in_space(&self, space: &str) -> Result<u64> {
+        let mut client = self.lock()?;
+        let count: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM documents WHERE space_id = $1 AND deleted_at IS NULL",
+                &[&space],
+            )?
+            .get(0);
+        Ok(nonnegative_u64(count))
+    }
+
+    fn count_shares_for_doc(&self, doc_uuid: &str) -> Result<u64> {
+        let mut client = self.lock()?;
+        let count: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM shares WHERE doc_uuid = $1",
+                &[&doc_uuid],
+            )?
+            .get(0);
+        Ok(nonnegative_u64(count))
+    }
+
+    fn asset_bytes_total(&self) -> Result<u64> {
+        let mut client = self.lock()?;
+        // assets 主键是内容哈希，天然去重；SUM 在空表上返回 NULL，用 COALESCE 归零。
+        let total: i64 = client
+            .query_one(
+                "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM assets",
+                &[],
+            )?
+            .get(0);
+        Ok(nonnegative_u64(total))
+    }
+
+    fn usage_counts(&self) -> Result<UsageCounts> {
+        let mut client = self.lock()?;
+        // 六张表分别计数：口径与单项计数方法完全一致，避免汇总接口与配额检查打架。
+        let spaces: i64 = client.query_one("SELECT COUNT(*) FROM spaces", &[])?.get(0);
+        let documents: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM documents WHERE deleted_at IS NULL",
+                &[],
+            )?
+            .get(0);
+        let assets_bytes: i64 = client
+            .query_one(
+                "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM assets",
+                &[],
+            )?
+            .get(0);
+        let shares: i64 = client.query_one("SELECT COUNT(*) FROM shares", &[])?.get(0);
+        let revisions: i64 = client
+            .query_one("SELECT COUNT(*) FROM revisions", &[])?
+            .get(0);
+        let trash_entries: i64 = client.query_one("SELECT COUNT(*) FROM trash", &[])?.get(0);
+        Ok(UsageCounts {
+            spaces: nonnegative_u64(spaces),
+            documents: nonnegative_u64(documents),
+            assets_bytes: nonnegative_u64(assets_bytes),
+            shares: nonnegative_u64(shares),
+            revisions: nonnegative_u64(revisions),
+            trash_entries: nonnegative_u64(trash_entries),
+        })
     }
 
     fn idempotency_get(&self, identity: &str, key_hash: &str) -> Result<Option<IdempotencyRecord>> {

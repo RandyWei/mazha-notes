@@ -8,6 +8,7 @@ members = [
     "crates/mazha-cloud-server",
     "crates/mazha-cloud-local",
     "crates/mazha-cloud-import",
+    "crates/mazha-cloud-history",
     "crates/mazha-store",
     "crates/mazha-export",
     "crates/mazha-plugin",
@@ -24,6 +25,10 @@ rust-version = "1.92"
 license = "AGPL-3.0-or-later"
 authors = ["RandyWei <weizhengheng@chinahrt.com>"]
 repository = ""
+
+# C5 历史 / 回收站 / 中文搜索 / 配额限流纯逻辑，供服务端等上层以 workspace 依赖引用。
+[workspace.dependencies]
+mazha-cloud-history = { path = "crates/mazha-cloud-history" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

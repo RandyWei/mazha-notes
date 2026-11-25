@@ -215,6 +215,14 @@ N1 实时多人光标/选区协作；N2 组织/团队/审批流；N3 首版云�
 
 ## 7. 存储、部署与交付边界
 
+### 7.1 C5 wire 冻结（D135）
+
+- **历史**：快照载荷为 `b"MZR1"` + 合并正文 UTF-8 字节（无 CRDT 帧）。`GET /api/v1/docs/{uuid}/revisions` → `{"revisions":[RevisionSummary{revision_id,doc_uuid,author,created_at,summary,size_bytes}]}`（新→旧，不含快照、不绑定分享）。`POST /api/v1/docs/{uuid}/revisions/{id}/restore`（Editor + 幂等键）先写回滚前快照再替换正文，保留 `doc_uuid` 与分享链接、递增 `revision`；未知 id 404、已清理/过期 410、跨文档 404；审计 `revision.restore` / `revision.purge`。
+- **回收站**：`GET /api/v1/trash?space=&limit=` → `{"entries":[TrashEntryView{trash_id,entity_type,entity_id,deleted_by,deleted_at,purge_after,title}]}`；`POST /api/v1/trash/{id}/restore` 保留 `doc_uuid`/层级/分享，UUID 或路径撞活文档均 409 不覆盖；`DELETE /api/v1/trash/{id}` 立即清理并递减附件引用计数；`purge_after` 到期由列举/启动惰性清扫并写审计，引用计数归零才删字节。
+- **搜索**：`GET /api/v1/search?q=&space=&scope=all|title|content`，空 `q` 返回空结果；中文按 Unicode 标量小写子串匹配（不承诺分词），内容命中取当前合并正文；`space` 只能收窄，无权限返回空结果 200；结果仅 `SearchHit{doc_uuid,space_id,folder_id,title,snippet}`（snippet ≤96 字），不含 token/cookie。
+- **配额 / 限流**：写接口进程内令牌桶按用户（否则 IP）限流，超限 429 + `Retry-After`；文档数/分享数/历史条数超限 413 + 中文诊断；参数错误 400，禁止 500 掩盖。`GET /api/v1/usage` → `UsageReport{spaces,documents,assets_bytes,shares,revisions,trash_entries}`；`/metrics` 不含凭据。默认值见 SPEC D135。
+- **存储 / 纯逻辑**：迁移 `004_history.sql` 只增不删（`revisions` 表、清理索引；复用 `trash`）。新 crate `mazha-cloud-history` 承载快照编解码、保留/清理计划、匹配与 snippet、配额判定；无网络/GUI/async/线程，Local-only 不构造。
+
 | 项 | 冻结口径 |
 | --- | --- |
 | 数据库 | `CloudStore` trait：`PostgresStore` **默认**（正文帧 `bytea`，搜索/FTS 与审计走索引）；`SqliteStore` **仅供本地开发自测**，不进部署主路径（D125 / N8）。 |

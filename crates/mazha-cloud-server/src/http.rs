@@ -6,11 +6,16 @@
 
 use mazha_cloud_api::{
     Asset as ApiAsset, CONTENT_PROTOCOL, ContentUpdate, CreateShareRequest, CreatedShare, DocBody,
-    DocUuid, ExportFormat, IdempotencyKey, ImportConflict, ImportPlanResponse, ImportRequest,
-    ImportResult, MANIFEST_VERSION, ManifestAsset, ManifestDocument, PlannedAsset, PlannedDocument,
-    ShareLink, SharePermission, ShareToken, SpaceId, SpaceManifest, UserId, content_etag,
+    DocUuid, ExportFormat, FolderId, IdempotencyKey, ImportConflict, ImportPlanResponse,
+    ImportRequest, ImportResult, MANIFEST_VERSION, ManifestAsset, ManifestDocument, PlannedAsset,
+    PlannedDocument, Revision, RevisionSummary, SearchHit, SearchScope, ShareLink, SharePermission,
+    ShareToken, SpaceId, SpaceManifest, TrashEntryView, UsageReport, UserId, content_etag,
     decode_import_bytes, decode_state_vector_param, hash_share_token, validate_content_frames,
-    validate_share_request, validate_state_vector,
+    validate_search_query, validate_share_request, validate_state_vector,
+};
+use mazha_cloud_history::{
+    RevisionMeta, TrashMeta, check_quota, decode_snapshot, encode_snapshot, make_snippet,
+    plan_revision_retention, plan_trash_purge, search_text_matches,
 };
 use mazha_cloud_import::{
     ImportAction, ImportError, ImportFile, ImportPlanData, MANIFEST_FILE_NAME, PlannedAction,
@@ -21,6 +26,7 @@ use mazha_export::{to_docx, to_epub, to_html_document, to_pdf};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Response, Server};
 
 use crate::assets::{AssetStore, FsAssets, MemoryAssets};
@@ -56,7 +62,10 @@ const CAPABILITIES: &[&str] = &[
 ];
 const DEVICE_CODE_TTL_SECONDS: i64 = 600;
 const SESSION_TTL_SECONDS: i64 = 30 * 24 * 3600;
-const TRASH_RETENTION_SECONDS: i64 = 30 * 24 * 3600;
+/// 搜索结果的硬上限，防止一次请求把整个私有库枚举出去。
+const SEARCH_RESULT_LIMIT: usize = 200;
+/// snippet 的 Unicode 标量上限，冻结契约见 D135。
+const SEARCH_SNIPPET_CHARS: usize = 96;
 /// 浏览器保存密码 cookie 的最大秒数（30 天）。服务端每次请求都会重算 MAC，
 /// 撤销、过期或改密即时失效，这个值只是让浏览器不必无限期保留 cookie。
 const SHARE_COOKIE_MAX_AGE: i64 = 30 * 24 * 3600;
@@ -467,10 +476,62 @@ fn idempotency_identity(request: &HttpRequest, context: &RequestContext<'_>) -> 
     "anonymous".to_owned()
 }
 
-/// 统一入口：校验幂等键 → 回放或分发 → 保存成功响应。
+/// 限流身份：已认证请求按用户，否则按反代 IP / socket IP。
+///
+/// 不能直接用幂等身份：注册/登录用 `body.username` 作幂等身份，若拿它限流，
+/// 攻击者可以随便换用户名绕过；未认证时只信由反代或 tiny_http 适配层写入的可信头。
+fn rate_limit_identity(request: &HttpRequest, context: &RequestContext<'_>) -> String {
+    if let Ok(auth) = authenticate(request, context) {
+        return auth.user.user_id;
+    }
+    request
+        .header("x-forwarded-for")
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            request
+                .header("x-real-ip")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("anonymous")
+        .to_owned()
+}
+
+/// 当前时间的毫秒整数；令牌桶按毫秒计算补充量，转换失败时取 0（只影响一次补充量）。
+fn now_ms() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+/// 统一入口：限流 → 校验幂等键 → 回放或分发 → 保存成功响应。
 pub fn handle_request(request: &HttpRequest, context: &RequestContext<'_>) -> HttpResponse {
-    // 分享密码提交是匿名浏览器表单，豁免幂等键与响应回放（详见函数注释）。
+    // 分享密码提交是匿名浏览器表单：访客没有账号，且 cookie 校验本身无副作用，
+    // 若对它限流，同一 Wi-Fi 出口下的多位访客会因共享 IP 互相 429。沿用幂等豁免。
     let write = is_write(&request.method) && !is_public_share_submit(request);
+    if write && context.config.rate_limit_per_min > 0 {
+        let identity = rate_limit_identity(request, context);
+        if !context.config.rate_limiter.check(
+            &identity,
+            now_ms(),
+            context.config.rate_limit_burst,
+            context.config.rate_limit_per_min,
+        ) {
+            let mut response = HttpResponse::error(&CloudError::TooManyRequests(
+                "写请求过于频繁，请稍后重试".to_owned(),
+            ));
+            response
+                .headers
+                .push(("Retry-After".to_owned(), "60".to_owned()));
+            return response;
+        }
+    }
     let key: Option<IdempotencyKey> = if write {
         let Some(raw) = request.header("idempotency-key") else {
             return HttpResponse::error(&CloudError::BadRequest(
@@ -571,7 +632,15 @@ fn dispatch(request: &HttpRequest, context: &RequestContext<'_>) -> HttpResponse
         ("GET", ["api", "v1", "docs", uuid]) => get_doc(request, context, uuid),
         ("GET", ["api", "v1", "docs", uuid, "content"]) => get_content(request, context, uuid),
         ("POST", ["api", "v1", "docs", uuid, "content"]) => post_content(request, context, uuid),
+        ("GET", ["api", "v1", "docs", uuid, "revisions"]) => list_revisions(request, context, uuid),
+        ("POST", ["api", "v1", "docs", uuid, "revisions", id, "restore"]) => {
+            restore_revision(request, context, uuid, id)
+        }
         ("DELETE", ["api", "v1", "docs", uuid]) => delete_doc(request, context, uuid),
+        ("GET", ["api", "v1", "trash"]) => list_trash(request, context),
+        ("POST", ["api", "v1", "trash", id, "restore"]) => restore_trash(request, context, id),
+        ("DELETE", ["api", "v1", "trash", id]) => purge_trash(request, context, id),
+        ("GET", ["api", "v1", "usage"]) => usage(request, context),
         ("POST", ["api", "v1", "import"]) => import_space(request, context),
         ("GET", ["api", "v1", "docs", uuid, "export"]) => export_document(request, context, uuid),
         ("GET", ["api", "v1", "spaces", id, "export"]) => export_space(request, context, id),
@@ -1277,6 +1346,12 @@ fn create_doc(
         }
     }
     let aliases = parse_aliases(&body)?;
+    // 配额是服务端硬约束：UI 禁用只是提示，绕过前端直调 API 也必须 413。
+    enforce_quota(
+        context.store.count_documents_in_space(id)?,
+        context.config.max_docs_per_space,
+        "文档数",
+    )?;
     let now = now_secs();
     let document = Document {
         doc_uuid: new_id(),
@@ -1420,7 +1495,7 @@ fn delete_doc(
         snapshot: serde_json::to_value(&document)?,
         deleted_by: Some(auth.user.user_id.clone()),
         deleted_at: now,
-        purge_after: now + TRASH_RETENTION_SECONDS,
+        purge_after: now + context.config.trash_retention_days.saturating_mul(86_400),
     })?;
     context.store.soft_delete_document(uuid, now)?;
     write_audit(
@@ -1436,19 +1511,555 @@ fn delete_doc(
     ))
 }
 
-/// 最小搜索：标题/别名 LIKE，结果按空间角色过滤，不返回私有库内容。
+/// 中文全文搜索：标题/别名与当前合并正文的小写子串匹配，按权限过滤（D135）。
+///
+/// 不承诺分词；显式 `space` 只能收窄结果，无法借搜索探测无权访问的私有库。
+/// 空 `q` 直接返回空数组，绝不枚举知识库或正文。
 fn search(request: &HttpRequest, context: &RequestContext<'_>) -> Result<HttpResponse> {
     let auth = authenticate(request, context)?;
-    let query = request.query_param("q").unwrap_or_default();
-    let space_filter = request.query_param("space");
-    let mut results = context.store.search_documents(&query, &auth.user.user_id)?;
-    if let Some(space) = space_filter {
-        results.retain(|document| document.space_id == space);
+    let query = validate_search_query(&request.query_param("q").unwrap_or_default())?;
+    let scope = match request.query_param("scope") {
+        Some(raw) => SearchScope::parse(&raw)?,
+        None => SearchScope::default(),
+    };
+    if query.is_empty() {
+        return Ok(HttpResponse::json(200, &serde_json::json!({"results": []})));
     }
+    let space_filter = request
+        .query_param("space")
+        .filter(|space| !space.is_empty());
+    let mut results = Vec::new();
+    // visible_documents 已按成员关系过滤；无权限的显式 space 自然得到空列表（200）。
+    for document in context
+        .store
+        .visible_documents(&auth.user.user_id, space_filter.as_deref())?
+    {
+        // 只搜标题时无需读正文：坏帧不该让一次标题搜索变成 500。
+        let content = if scope == SearchScope::Title {
+            String::new()
+        } else {
+            let (frames, _) = stored_body(context.store, &document.doc_uuid)?;
+            rebuild_doc(&frames)?.text()
+        };
+        // 分别判断标题与正文命中：All 范围下标题命中但正文无关时，摘要必须来自标题，
+        // 否则用户会看到一段不含关键词的正文，像是搜索结果错了。
+        let title_hit = search_text_matches(
+            &query,
+            &document.title,
+            &document.aliases,
+            "",
+            SearchScope::Title,
+        );
+        let content_hit = scope != SearchScope::Title
+            && search_text_matches(&query, "", &[], &content, SearchScope::Content);
+        let matched = match scope {
+            SearchScope::All => title_hit || content_hit,
+            SearchScope::Title => title_hit,
+            SearchScope::Content => content_hit,
+        };
+        if !matched {
+            continue;
+        }
+        let snippet_source = if title_hit && (scope == SearchScope::Title || !content_hit) {
+            document.title.as_str()
+        } else {
+            content.as_str()
+        };
+        results.push(SearchHit {
+            doc_uuid: DocUuid::new(&document.doc_uuid)?,
+            space_id: SpaceId::new(&document.space_id)?,
+            folder_id: document
+                .folder_id
+                .as_deref()
+                .map(FolderId::new)
+                .transpose()?,
+            title: document.title.clone(),
+            snippet: make_snippet(snippet_source, &query, SEARCH_SNIPPET_CHARS),
+        });
+    }
+    // 结果按稳定 ID 排序并硬上限截断，避免把整个库一次性拉走。
+    results.sort_by(|left, right| left.doc_uuid.as_str().cmp(right.doc_uuid.as_str()));
+    results.truncate(SEARCH_RESULT_LIMIT);
     Ok(HttpResponse::json(
         200,
         &serde_json::json!({"results": results}),
     ))
+}
+
+/// 把纯逻辑层的配额错误映射为 413；诊断文案保持中文且指出具体配额名。
+fn enforce_quota(current: u64, limit: u64, label: &str) -> Result<()> {
+    check_quota(current, limit, label).map_err(|error| CloudError::TooLarge(error.to_string()))
+}
+
+/// 为一次写正文预留历史快照名额：先清理过期条目，再判定配额。
+///
+/// 必须在正文落库前调用，避免「正文已写入、历史却因 413 写不进去」的半提交状态。
+fn prepare_revision_slot(
+    context: &RequestContext<'_>,
+    request: &HttpRequest,
+    doc_uuid: &str,
+    actor: &str,
+) -> Result<()> {
+    // 先按保留策略释放过期/超额条目，再判定配额：否则保留期已到的旧快照会占着
+    // 名额，让一次正常编辑被误判成 413。
+    prune_revisions(context, request, doc_uuid, actor)?;
+    enforce_quota(
+        context.store.count_revisions(doc_uuid)?,
+        context.config.max_revisions_per_doc,
+        "历史版本",
+    )
+}
+
+/// 写一条 `MZR1` 文本快照，并按保留策略清理旧条目。
+///
+/// 快照只保存合并后的 UTF-8 文本：分享始终实时，历史不能生成固定版本链接（D129）。
+fn insert_snapshot_revision(
+    context: &RequestContext<'_>,
+    request: &HttpRequest,
+    doc_uuid: &str,
+    author: &str,
+    summary: &str,
+    text: &str,
+) -> Result<()> {
+    let snapshot = encode_snapshot(text);
+    let revision = Revision {
+        revision_id: new_id(),
+        doc_uuid: DocUuid::new(doc_uuid)?,
+        author: UserId::new(author)?,
+        created_at: now_secs(),
+        summary: summary.to_owned(),
+        snapshot,
+    };
+    context.store.insert_revision(&revision)?;
+    // 写入后再清理一次：条数上限以「最新 N 条」为准，刚写入的快照一定在保留集合内。
+    prune_revisions(context, request, doc_uuid, author)
+}
+
+/// 先占名额再写快照的便捷组合，供不存在半提交风险的回滚路径使用。
+fn write_snapshot_revision(
+    context: &RequestContext<'_>,
+    request: &HttpRequest,
+    doc_uuid: &str,
+    author: &str,
+    summary: &str,
+    text: &str,
+) -> Result<()> {
+    prepare_revision_slot(context, request, doc_uuid, author)?;
+    insert_snapshot_revision(context, request, doc_uuid, author, summary, text)
+}
+
+/// 惰性清理超出条数上限或保留期的历史快照，并逐条写审计。
+fn prune_revisions(
+    context: &RequestContext<'_>,
+    request: &HttpRequest,
+    doc_uuid: &str,
+    actor: &str,
+) -> Result<()> {
+    let metas: Vec<RevisionMeta> = context
+        .store
+        .list_revisions(doc_uuid)?
+        .into_iter()
+        .map(|revision| RevisionMeta {
+            revision_id: revision.revision_id,
+            created_at: revision.created_at,
+        })
+        .collect();
+    // 纯逻辑层按「天」接收保留期；服务层只负责把配置原样传入，不再自行换算成秒。
+    let expired = plan_revision_retention(
+        &metas,
+        now_secs(),
+        usize::try_from(context.config.max_revisions_per_doc).unwrap_or(usize::MAX),
+        context.config.revision_retention_days,
+    );
+    for revision_id in expired {
+        // 删除必须带上 doc_uuid：存储层按 (文档, 快照) 定位，防止跨文档误删。
+        context.store.delete_revision(doc_uuid, &revision_id)?;
+        write_audit(
+            context,
+            Some(actor),
+            "revision.purge",
+            &revision_id,
+            request,
+        );
+    }
+    Ok(())
+}
+
+/// 列举历史摘要（新→旧）；返回体绝不含快照字节，也绝不绑定分享。
+fn list_revisions(
+    request: &HttpRequest,
+    context: &RequestContext<'_>,
+    uuid: &str,
+) -> Result<HttpResponse> {
+    let auth = authenticate(request, context)?;
+    let document = context
+        .store
+        .document_by_uuid(uuid)?
+        .ok_or(CloudError::NotFound)?;
+    require_role(
+        context,
+        &auth.user.user_id,
+        &document.space_id,
+        SpaceRole::Reader,
+    )?;
+    let mut revisions = Vec::new();
+    for revision in context.store.list_revisions(uuid)? {
+        revisions.push(RevisionSummary {
+            revision_id: revision.revision_id,
+            doc_uuid: DocUuid::new(revision.doc_uuid.as_str())?,
+            author: UserId::new(revision.author.as_str())?,
+            created_at: revision.created_at,
+            summary: revision.summary,
+            size_bytes: revision.snapshot.len() as u64,
+        });
+    }
+    Ok(HttpResponse::json(
+        200,
+        &serde_json::json!({"revisions": revisions}),
+    ))
+}
+
+/// 回滚历史快照：先保存回滚前的正文为一条新历史，再替换正文并递增修订号。
+///
+/// `doc_uuid` 与分享链接都不动：分享永远是实时的，回滚只改变当前正文（D129）。
+fn restore_revision(
+    request: &HttpRequest,
+    context: &RequestContext<'_>,
+    uuid: &str,
+    id: &str,
+) -> Result<HttpResponse> {
+    let auth = authenticate(request, context)?;
+    let mut document = context
+        .store
+        .document_by_uuid(uuid)?
+        .ok_or(CloudError::NotFound)?;
+    require_role(
+        context,
+        &auth.user.user_id,
+        &document.space_id,
+        SpaceRole::Editor,
+    )?;
+    let revision = context
+        .store
+        .revision_by_id(uuid, id)?
+        .ok_or(CloudError::NotFound)?;
+    let text = decode_snapshot(&revision.snapshot)
+        .map_err(|error| CloudError::Storage(format!("历史快照损坏或不是合法 UTF-8：{error}")))?;
+    let now = now_secs();
+    // 保留天数为 0 表示关闭时间窗口：此时旧快照仍可回滚，只受条数上限约束。
+    if context.config.revision_retention_days > 0
+        && now.saturating_sub(revision.created_at)
+            > context
+                .config
+                .revision_retention_days
+                .saturating_mul(86_400)
+    {
+        return Err(CloudError::Gone("历史快照已过期或已清理".to_owned()));
+    }
+
+    let (old_frames, old_etag) = stored_body(context.store, uuid)?;
+    let current = rebuild_doc(&old_frames)?;
+    let before_text = current.text();
+    // 回滚前快照必须先落库：一旦后续写正文失败，用户仍可从历史找回现场。
+    write_snapshot_revision(
+        context,
+        request,
+        uuid,
+        &auth.user.user_id,
+        "回滚前快照",
+        &before_text,
+    )?;
+
+    // 目标文本按快照语义用 from_text 解释；写库时用差量替换当前 CRDT，
+    // 直接追加 from_text 的完整帧会把旧正文拼在前面，违反回滚语义。
+    let target = CrdtDoc::from_text(&text);
+    let target_text = target.text();
+    let base_state_vector = current.state_vector();
+    let mut staged = current.fork();
+    let old_length = staged.text().chars().count();
+    staged
+        .replace(0, old_length, &target_text)
+        .map_err(|error| CloudError::Storage(format!("回滚正文替换失败：{error}")))?;
+    let frame = staged
+        .encode_diff(&base_state_vector)
+        .map_err(|error| CloudError::Storage(format!("回滚差量编码失败：{error}")))?;
+    let mut all_frames = old_frames;
+    all_frames.push(frame.clone());
+    let state_vector = staged.state_vector();
+    let new_etag = content_etag(&state_vector, &all_frames);
+    context.store.append_content_frames(
+        uuid,
+        std::slice::from_ref(&frame),
+        Some(&old_etag),
+        &new_etag,
+    )?;
+    document.revision += 1;
+    document.updated_at = now;
+    context.store.update_document(&document)?;
+    write_audit(
+        context,
+        Some(&auth.user.user_id),
+        "revision.restore",
+        id,
+        request,
+    );
+    Ok(HttpResponse::json(200, &serde_json::to_value(document)?))
+}
+
+/// 从回收站快照取回文档实体；非文档条目或损坏快照不参与恢复/权限判定。
+fn trash_document(entry: &crate::model::TrashEntry) -> Option<Document> {
+    if entry.entity_type != "document" {
+        return None;
+    }
+    serde_json::from_value(entry.snapshot.clone()).ok()
+}
+
+/// 回收站条目是否对当前用户可见：按快照所属空间二次校验角色。
+fn trash_entry_visible(
+    context: &RequestContext<'_>,
+    entry: &crate::model::TrashEntry,
+    user_id: &str,
+) -> Result<bool> {
+    let Some(document) = trash_document(entry) else {
+        return Ok(false);
+    };
+    Ok(context
+        .store
+        .role_for(&document.space_id, user_id)?
+        .is_some_and(|role| crate::model::role_satisfies(role, SpaceRole::Reader)))
+}
+
+/// 把回收站元数据映射为冻结视图；标题取快照里的原文，缺失时退回实体 ID。
+///
+/// 删除者 ID 来自服务端存储，出现非法值时属于数据损坏，按存储错误上报而不是
+/// 静默丢弃，避免把「系统删除」伪装成「某个合法用户删除」。
+fn trash_view(entry: &crate::model::TrashEntry) -> Result<TrashEntryView> {
+    let title = entry
+        .snapshot
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .filter(|title| !title.is_empty())
+        .unwrap_or(&entry.entity_id)
+        .to_owned();
+    let deleted_by = entry
+        .deleted_by
+        .as_deref()
+        .map(UserId::new)
+        .transpose()
+        .map_err(|error| CloudError::Storage(format!("回收站条目的删除者 ID 非法：{error}")))?;
+    Ok(TrashEntryView {
+        trash_id: entry.trash_id.clone(),
+        entity_type: entry.entity_type.clone(),
+        entity_id: entry.entity_id.clone(),
+        deleted_by,
+        deleted_at: entry.deleted_at,
+        purge_after: entry.purge_after,
+        title,
+    })
+}
+
+/// 彻底清理一条回收站条目的附件引用；字节删除需要存储层补 delete 接口。
+///
+/// 这里只按正文中的 `/assets/{hash}` 去重后递减引用计数，引用归零前字节必须保留，
+/// 否则同哈希的其它文档会读到空文件。`AssetStore` 目前只有 put/get，故字节 GC 留 TODO。
+fn release_trash_assets(context: &RequestContext<'_>, doc_uuid: &str) -> Result<()> {
+    let (frames, _) = stored_body(context.store, doc_uuid)?;
+    if frames.is_empty() {
+        return Ok(());
+    }
+    let text = rebuild_doc(&frames)?.text();
+    let mut hashes = BTreeSet::new();
+    for piece in text.split("/assets/").skip(1) {
+        let hash: String = piece
+            .chars()
+            .take(64)
+            .take_while(|ch| ch.is_ascii_hexdigit())
+            .collect();
+        if hash.len() == 64 {
+            hashes.insert(hash);
+        }
+    }
+    for hash in hashes {
+        if let Some(asset) = context.store.asset_by_hash(&hash)? {
+            context
+                .store
+                .set_asset_ref_count(&hash, asset.ref_count.saturating_sub(1))?;
+            // TODO(C5): 引用计数归零后按哈希删除附件字节；当前 AssetStore 无 delete 接口，
+            // 不在本阶段扩大存储 trait 的改动范围。保留字节不影响正确性，只多占空间。
+        }
+    }
+    Ok(())
+}
+
+/// 惰性清扫到期回收站条目：逐条审计引用处理后再删元数据。
+fn purge_expired_trash(context: &RequestContext<'_>, request: &HttpRequest) -> Result<()> {
+    let entries = context.store.list_trash(None, usize::MAX)?;
+    let metas: Vec<TrashMeta> = entries
+        .iter()
+        .map(|entry| TrashMeta {
+            trash_id: entry.trash_id.clone(),
+            purge_after: entry.purge_after,
+        })
+        .collect();
+    // 惰性清扫可能由匿名请求触发（公开分享访问也会走列表端点之外的路径），
+    // 审计只在确实带着有效凭证时记录操作者，不把 token 本身写进审计。
+    let actor = authenticate(request, context)
+        .ok()
+        .map(|auth| auth.user.user_id);
+    for trash_id in plan_trash_purge(&metas, now_secs()) {
+        if let Some(entry) = entries.iter().find(|entry| entry.trash_id == trash_id)
+            && let Some(document) = trash_document(entry)
+        {
+            release_trash_assets(context, &document.doc_uuid)?;
+        }
+        context.store.delete_trash(&trash_id)?;
+        write_audit(context, actor.as_deref(), "trash.purge", &trash_id, request);
+    }
+    Ok(())
+}
+
+/// 列出回收站条目：先惰性清扫过期项，再按空间角色二次过滤。
+fn list_trash(request: &HttpRequest, context: &RequestContext<'_>) -> Result<HttpResponse> {
+    let auth = authenticate(request, context)?;
+    purge_expired_trash(context, request)?;
+    let space_filter = request
+        .query_param("space")
+        .filter(|space| !space.is_empty());
+    let limit = match request.query_param("limit") {
+        None => 100_usize,
+        Some(raw) if raw.trim().is_empty() => 100_usize,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| CloudError::BadRequest("limit 必须是非负整数".to_owned()))?,
+    };
+    let mut entries = Vec::new();
+    for entry in context.store.list_trash(space_filter.as_deref(), limit)? {
+        if trash_entry_visible(context, &entry, &auth.user.user_id)? {
+            entries.push(trash_view(&entry)?);
+        }
+    }
+    Ok(HttpResponse::json(
+        200,
+        &serde_json::json!({"entries": entries}),
+    ))
+}
+
+/// 恢复回收站文档：保留 doc_uuid、层级与分享；UUID/路径撞活文档一律 409。
+fn restore_trash(
+    request: &HttpRequest,
+    context: &RequestContext<'_>,
+    id: &str,
+) -> Result<HttpResponse> {
+    let auth = authenticate(request, context)?;
+    let entry = context.store.trash_by_id(id)?.ok_or(CloudError::NotFound)?;
+    if entry.entity_type != "document" {
+        return Err(CloudError::BadRequest(
+            "当前只支持恢复 document 类型的回收站条目".to_owned(),
+        ));
+    }
+    let mut document: Document = serde_json::from_value(entry.snapshot.clone())
+        .map_err(|error| CloudError::Storage(format!("回收站文档快照损坏：{error}")))?;
+    require_role(
+        context,
+        &auth.user.user_id,
+        &document.space_id,
+        SpaceRole::Editor,
+    )?;
+    let existing = context.store.document_by_uuid(&document.doc_uuid)?;
+    if existing
+        .as_ref()
+        .is_some_and(|current| current.deleted_at.is_none())
+    {
+        return Err(CloudError::Conflict(
+            "文档 UUID 已被活文档占用，拒绝覆盖".to_owned(),
+        ));
+    }
+    // 路径冲突只和同空间的活文档比较；已软删除的同一文档不算冲突。
+    let occupied: BTreeSet<String> = context
+        .store
+        .visible_documents(&auth.user.user_id, Some(&document.space_id))?
+        .into_iter()
+        .filter(|current| current.doc_uuid != document.doc_uuid)
+        .flat_map(|current| {
+            let mut paths = current.aliases;
+            paths.push(format!("{}.md", current.title));
+            paths
+        })
+        .filter_map(|path| normalize_path(&path).ok())
+        .collect();
+    for path in document
+        .aliases
+        .iter()
+        .cloned()
+        .chain(std::iter::once(format!("{}.md", document.title)))
+    {
+        if let Ok(path) = normalize_path(&path)
+            && occupied.contains(&path)
+        {
+            return Err(CloudError::Conflict(
+                "归一化路径已被同空间的活文档占用，拒绝覆盖".to_owned(),
+            ));
+        }
+    }
+    document.deleted_at = None;
+    document.updated_at = now_secs();
+    if existing.is_some() {
+        context.store.update_document(&document)?;
+    } else {
+        context.store.insert_document(&document)?;
+    }
+    context.store.delete_trash(id)?;
+    write_audit(
+        context,
+        Some(&auth.user.user_id),
+        "trash.restore",
+        id,
+        request,
+    );
+    Ok(HttpResponse::json(200, &serde_json::to_value(document)?))
+}
+
+/// 立即清理回收站条目：删除元数据并递减附件引用，恢复路径不会调用这里。
+fn purge_trash(
+    request: &HttpRequest,
+    context: &RequestContext<'_>,
+    id: &str,
+) -> Result<HttpResponse> {
+    let auth = authenticate(request, context)?;
+    let entry = context.store.trash_by_id(id)?.ok_or(CloudError::NotFound)?;
+    if let Some(document) = trash_document(&entry) {
+        require_role(
+            context,
+            &auth.user.user_id,
+            &document.space_id,
+            SpaceRole::Editor,
+        )?;
+        release_trash_assets(context, &document.doc_uuid)?;
+    }
+    context.store.delete_trash(id)?;
+    write_audit(
+        context,
+        Some(&auth.user.user_id),
+        "trash.purge",
+        id,
+        request,
+    );
+    Ok(HttpResponse::json(200, &serde_json::json!({"purged": id})))
+}
+
+/// 用量报告：仅成员可读；所有计数来自存储层聚合，不在此重复扫描正文帧。
+fn usage(request: &HttpRequest, context: &RequestContext<'_>) -> Result<HttpResponse> {
+    let _auth = authenticate(request, context)?;
+    let counts = context.store.usage_counts()?;
+    let report = UsageReport {
+        spaces: counts.spaces,
+        documents: counts.documents,
+        assets_bytes: counts.assets_bytes,
+        shares: counts.shares,
+        revisions: counts.revisions,
+        trash_entries: counts.trash_entries,
+    };
+    Ok(HttpResponse::json(200, &serde_json::to_value(report)?))
 }
 
 /// 从存储帧重建 CRDT 文档；帧来自服务端自身存储，解码失败属于数据损坏。
@@ -1600,9 +2211,20 @@ fn post_content(
     all_frames.extend_from_slice(&update.update_frames);
     let state_vector = staged.state_vector();
     let new_etag = content_etag(&state_vector, &all_frames);
+    // 历史名额必须在正文 CAS 前检查；否则正文成功而历史 413 会留下无法回滚的写入。
+    prepare_revision_slot(context, request, uuid, &auth.user.user_id)?;
     context
         .store
         .append_content_frames(uuid, &update.update_frames, Some(&old_etag), &new_etag)?;
+    // 快照记录合并后的全文，所以回滚只需按文本重建，不依赖客户端留下的 CRDT 帧。
+    insert_snapshot_revision(
+        context,
+        request,
+        uuid,
+        &auth.user.user_id,
+        update.summary.as_deref().unwrap_or_default(),
+        &staged.text(),
+    )?;
     write_audit(
         context,
         Some(&auth.user.user_id),
@@ -2226,6 +2848,11 @@ fn create_share(
     uuid: &str,
 ) -> Result<HttpResponse> {
     let (auth, document) = authorize_share_document(request, context, uuid, SpaceRole::Editor)?;
+    enforce_quota(
+        context.store.count_shares_for_doc(uuid)?,
+        context.config.max_shares_per_doc,
+        "分享数",
+    )?;
     // 空体按空对象处理：password/expires_at 都是可选项，缺省即无密码、不过期。
     let payload: CreateShareRequest = serde_json::from_value(json_body(request)?)?;
     let now = now_secs();
@@ -2452,7 +3079,7 @@ pub fn serve(config: Config, store: Box<dyn CloudStore>) -> Result<()> {
     let server =
         Server::http(&config.bind).map_err(|error| CloudError::Storage(error.to_string()))?;
     for mut incoming in server.incoming_requests() {
-        let headers: Vec<(String, String)> = incoming
+        let mut headers: Vec<(String, String)> = incoming
             .headers()
             .iter()
             .map(|header| {
@@ -2462,6 +3089,15 @@ pub fn serve(config: Config, store: Box<dyn CloudStore>) -> Result<()> {
                 )
             })
             .collect();
+        // 未认证请求的限流身份依赖 IP：反代应显式写入 X-Real-Ip，
+        // 直连时由 tiny_http 的 socket 地址兜底，避免所有访客共用 anonymous 桶。
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("x-real-ip"))
+            && let Some(address) = incoming.remote_addr()
+        {
+            headers.push(("x-real-ip".to_owned(), address.ip().to_string()));
+        }
         let mut bytes = Vec::new();
         let limit = config.max_upload_bytes.saturating_add(1);
         let _ = incoming.as_reader().take(limit).read_to_end(&mut bytes);
@@ -3442,6 +4078,7 @@ mod tests {
         let update = ContentUpdate {
             update_frames: frames,
             base_state_vector: base,
+            summary: None,
         };
         let body = serde_json::to_value(update).expect("ContentUpdate 必须可序列化");
         call_write(
@@ -3942,6 +4579,7 @@ mod tests {
         let update = ContentUpdate {
             update_frames: vec![CrdtDoc::from_text(body).encode_update()],
             base_state_vector: None,
+            summary: Some("导入初始正文".to_owned()),
         };
         let written = call_write(
             store,
@@ -4627,6 +5265,7 @@ mod tests {
         let update = ContentUpdate {
             update_frames: vec![frame],
             base_state_vector: None,
+            summary: None,
         };
         let response = call_write(
             &fixture.store,
@@ -4906,5 +5545,705 @@ mod tests {
         assert_eq!(gone.status, 410, "{}", gone.body);
         assert!(gone.body.contains("分享链接已撤销或过期"));
         assert_share_headers(&gone);
+    }
+
+    /// C5 路由夹具：独立存储/配置、已登录 owner、一个空间与一篇空正文文档。
+    struct C5Fixture {
+        /// 与路由共享的内存存储。
+        store: InMemoryCloudStore,
+        /// 可由用例覆盖配额/保留期/限流的不依赖进程环境配置。
+        config: Config,
+        /// 文档所有者的 session token。
+        token: String,
+        /// 新建知识库 ID。
+        space_id: String,
+        /// 新建文档 UUID。
+        uuid: String,
+    }
+
+    /// 构造 C5 配置：默认允许注册，用例可用 overrides 覆盖配额与限流。
+    fn c5_config(overrides: &[(&str, &str)]) -> Config {
+        let mut pairs = vec![
+            ("MAZHA_CLOUD_REGISTRATION_ENABLED", "true"),
+            ("MAZHA_CLOUD_HOSTED", "false"),
+        ];
+        pairs.extend_from_slice(overrides);
+        Config::from_pairs(pairs)
+    }
+
+    /// 构造 C5 夹具，标题统一为「码札笔记」以便搜索断言。
+    fn c5_fixture(slug: &str, overrides: &[(&str, &str)]) -> C5Fixture {
+        let store = InMemoryCloudStore::new();
+        let config = c5_config(overrides);
+        let token = register_and_login(&store, &config, "owner");
+        let space_id = create_space(&store, &config, &token, slug);
+        let created = call_write(
+            &store,
+            &config,
+            "POST",
+            &format!("/api/v1/spaces/{space_id}/docs"),
+            &fresh_key("c5-doc"),
+            Some(&token),
+            json!({"title": "码札笔记"}),
+        );
+        assert_eq!(created.status, 201, "{}", created.body);
+        let uuid = created.body_json().unwrap()["doc_uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        C5Fixture {
+            store,
+            config,
+            token,
+            space_id,
+            uuid,
+        }
+    }
+
+    /// 用差量帧把文档正文整体替换为 `text`，并附带历史摘要。
+    ///
+    /// 空正文用全量帧，非空正文用 `replace` 差量，避免新旧文本拼接。
+    fn set_text(fixture: &C5Fixture, text: &str, summary: &str) -> HttpResponse {
+        let (frames, _) = fixture
+            .store
+            .content_frames(&fixture.uuid)
+            .unwrap()
+            .unwrap();
+        let frame = if frames.is_empty() {
+            CrdtDoc::from_text(text).encode_update()
+        } else {
+            let before = decode_frames(&frames);
+            let mut staged = before.fork();
+            let length = staged.text().chars().count();
+            staged.replace(0, length, text).expect("覆盖正文应成功");
+            staged
+                .encode_diff(&before.state_vector())
+                .expect("覆盖差量应可编码")
+        };
+        let update = ContentUpdate {
+            update_frames: vec![frame],
+            base_state_vector: None,
+            summary: Some(summary.to_owned()),
+        };
+        call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &format!("/api/v1/docs/{}/content", fixture.uuid),
+            &fresh_key("c5-content"),
+            Some(&fixture.token),
+            serde_json::to_value(update).unwrap(),
+        )
+    }
+
+    /// 从回收站列表响应中取出第一条条目的 ID。
+    fn first_trash_id(response: &HttpResponse) -> String {
+        response.body_json().unwrap()["entries"][0]["trash_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// 中文搜索：三态范围、权限过滤、空查询与非法参数都按 D135 契约处理。
+    #[test]
+    fn chinese_search_respects_scope_and_permissions() {
+        let fixture = c5_fixture("c5-search", &[]);
+        // 正文故意不含标题关键词「码札」，才能区分 title / content 两种范围。
+        let written = set_text(&fixture, "# 标题不重复\r\n正文：山茶花开放。\r\n", "初始");
+        assert_eq!(written.status, 200, "{}", written.body);
+
+        let all = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/search?q=码札&scope=all",
+            Some(&fixture.token),
+        );
+        assert_eq!(all.status, 200, "{}", all.body);
+        let results = all.body_json().unwrap()["results"].clone();
+        assert_eq!(results.as_array().unwrap().len(), 1);
+        assert_eq!(results[0]["doc_uuid"], fixture.uuid);
+        assert_eq!(results[0]["title"], "码札笔记");
+        assert!(results[0]["snippet"].as_str().unwrap().contains("码札"));
+        assert!(results[0]["snippet"].as_str().unwrap().chars().count() <= 96);
+
+        let title_hit = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/search?q=码札&scope=title",
+            Some(&fixture.token),
+        );
+        assert_eq!(
+            title_hit.body_json().unwrap()["results"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let title_miss = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/search?q=山茶花&scope=title",
+            Some(&fixture.token),
+        );
+        assert!(
+            title_miss.body_json().unwrap()["results"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let content_hit = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/search?q=山茶花&scope=content",
+            Some(&fixture.token),
+        );
+        let content_results = content_hit.body_json().unwrap()["results"].clone();
+        assert_eq!(content_results.as_array().unwrap().len(), 1);
+        assert!(
+            content_results[0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains("山茶花")
+        );
+        let content_miss = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/search?q=码札&scope=content",
+            Some(&fixture.token),
+        );
+        assert!(
+            content_miss.body_json().unwrap()["results"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // 空 q 不枚举知识库；未知空间与无角色用户都得到空结果而不是 403 泄露。
+        let empty = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/search?q=",
+            Some(&fixture.token),
+        );
+        assert!(
+            empty.body_json().unwrap()["results"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let wrong_space = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/search?q=码札&space=not-a-space",
+            Some(&fixture.token),
+        );
+        assert!(
+            wrong_space.body_json().unwrap()["results"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let outsider = register_and_login(&fixture.store, &fixture.config, "outsider");
+        let denied = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/search?q=码札",
+            Some(&outsider),
+        );
+        assert_eq!(denied.status, 200);
+        assert!(
+            denied.body_json().unwrap()["results"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let bad_scope = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/search?q=码札&scope=All",
+            Some(&fixture.token),
+        );
+        assert_eq!(bad_scope.status, 400);
+        assert!(bad_scope.body.contains("scope"));
+        let control = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/search?q=%0A",
+            Some(&fixture.token),
+        );
+        assert_eq!(control.status, 400);
+        assert!(control.body.contains("控制字符"));
+    }
+
+    /// 历史列表不泄露快照字节；回滚保留 doc_uuid 与实时分享，跨文档/未知/过期分别 404/410。
+    #[test]
+    fn history_lists_summaries_and_restores_without_breaking_shares() {
+        let fixture = c5_fixture("c5-history", &[]);
+        assert_eq!(set_text(&fixture, "第一版：清晨", "初始版本").status, 200);
+        assert_eq!(set_text(&fixture, "第二版：午后", "第二次编辑").status, 200);
+
+        let shared = call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &format!("/api/v1/docs/{}/shares", fixture.uuid),
+            &fresh_key("c5-share"),
+            Some(&fixture.token),
+            json!({}),
+        );
+        assert_eq!(shared.status, 201, "{}", shared.body);
+        let share_token = shared.body_json().unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let listed = call_read(
+            &fixture.store,
+            &fixture.config,
+            &format!("/api/v1/docs/{}/revisions", fixture.uuid),
+            Some(&fixture.token),
+        );
+        assert_eq!(listed.status, 200, "{}", listed.body);
+        assert!(!listed.body.contains("snapshot"));
+        assert!(!listed.body.contains("MZR1"));
+        let revisions = listed.body_json().unwrap()["revisions"].clone();
+        let rows = revisions.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        // 同一秒内两个快照的先后顺序由 revision_id 决定，测试只按摘要定位，不赌随机 ID。
+        let older = rows
+            .iter()
+            .find(|row| row["summary"] == "初始版本")
+            .expect("缺少初始快照");
+        let newer = rows
+            .iter()
+            .find(|row| row["summary"] == "第二次编辑")
+            .expect("缺少第二次快照");
+        assert_eq!(older["doc_uuid"], fixture.uuid);
+        assert!(newer["size_bytes"].as_u64().unwrap() > 4);
+        let older_id = older["revision_id"].as_str().unwrap().to_owned();
+
+        let restored = call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &format!("/api/v1/docs/{}/revisions/{older_id}/restore", fixture.uuid),
+            &fresh_key("c5-restore-rev"),
+            Some(&fixture.token),
+            json!({}),
+        );
+        assert_eq!(restored.status, 200, "{}", restored.body);
+        assert_eq!(stored_text(&fixture.store, &fixture.uuid), "第一版：清晨");
+        assert_eq!(fixture.store.list_shares(&fixture.uuid).unwrap().len(), 1);
+        let live = call_public(
+            &fixture.store,
+            &fixture.config,
+            "GET",
+            &format!("/s/{share_token}"),
+            &[],
+            "",
+        );
+        assert_eq!(live.status, 200);
+        assert!(live.body.contains("第一版：清晨"));
+
+        let missing = call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &format!(
+                "/api/v1/docs/{}/revisions/not-a-revision/restore",
+                fixture.uuid
+            ),
+            &fresh_key("c5-restore-missing"),
+            Some(&fixture.token),
+            json!({}),
+        );
+        assert_eq!(missing.status, 404);
+        let other = call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &format!("/api/v1/spaces/{}/docs", fixture.space_id),
+            &fresh_key("c5-other-doc"),
+            Some(&fixture.token),
+            json!({"title": "另一篇"}),
+        );
+        let other_uuid = other.body_json().unwrap()["doc_uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cross = call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &format!("/api/v1/docs/{other_uuid}/revisions/{older_id}/restore"),
+            &fresh_key("c5-restore-cross"),
+            Some(&fixture.token),
+            json!({}),
+        );
+        assert_eq!(cross.status, 404);
+
+        // 过期快照由 HTTP 层按保留天数判定 410；存储层仍保留行以便审计。
+        let expired = c5_fixture(
+            "c5-expired",
+            &[("MAZHA_CLOUD_REVISION_RETENTION_DAYS", "1")],
+        );
+        let owner_id = expired
+            .store
+            .user_by_username("owner")
+            .unwrap()
+            .unwrap()
+            .user_id;
+        let stale = mazha_cloud_api::Revision {
+            revision_id: "stale-revision".to_owned(),
+            doc_uuid: DocUuid::new(&expired.uuid).unwrap(),
+            author: mazha_cloud_api::UserId::new(owner_id).unwrap(),
+            created_at: now_secs() - 2 * 86_400,
+            summary: "过期快照".to_owned(),
+            snapshot: mazha_cloud_history::encode_snapshot("旧文本"),
+        };
+        expired.store.insert_revision(&stale).unwrap();
+        let gone = call_write(
+            &expired.store,
+            &expired.config,
+            "POST",
+            &format!(
+                "/api/v1/docs/{}/revisions/stale-revision/restore",
+                expired.uuid
+            ),
+            &fresh_key("c5-restore-expired"),
+            Some(&expired.token),
+            json!({}),
+        );
+        assert_eq!(gone.status, 410, "{}", gone.body);
+        assert!(gone.body.contains("过期"));
+    }
+
+    /// 回收站：恢复保留正文与分享；路径冲突 409；彻底清理后条目消失且文档仍删除。
+    #[test]
+    fn trash_restore_conflict_and_purge_are_scoped() {
+        let fixture = c5_fixture("c5-trash", &[]);
+        assert_eq!(set_text(&fixture, "草稿正文", "初始").status, 200);
+        let shared = call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &format!("/api/v1/docs/{}/shares", fixture.uuid),
+            &fresh_key("c5-trash-share"),
+            Some(&fixture.token),
+            json!({}),
+        );
+        assert_eq!(shared.status, 201);
+
+        let deleted = call_write(
+            &fixture.store,
+            &fixture.config,
+            "DELETE",
+            &format!("/api/v1/docs/{}", fixture.uuid),
+            &fresh_key("c5-delete"),
+            Some(&fixture.token),
+            json!({}),
+        );
+        assert_eq!(deleted.status, 200, "{}", deleted.body);
+        assert!(
+            fixture
+                .store
+                .document_by_uuid(&fixture.uuid)
+                .unwrap()
+                .unwrap()
+                .deleted_at
+                .is_some()
+        );
+
+        let listed = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/trash",
+            Some(&fixture.token),
+        );
+        assert_eq!(listed.status, 200, "{}", listed.body);
+        let entries = listed.body_json().unwrap()["entries"].clone();
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(entries[0]["entity_id"], fixture.uuid);
+        assert_eq!(entries[0]["entity_type"], "document");
+        assert!(entries[0]["deleted_by"].is_string());
+        assert!(entries[0]["purge_after"].as_i64().unwrap() > now_secs());
+        let trash_id = first_trash_id(&listed);
+
+        let restored = call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &format!("/api/v1/trash/{trash_id}/restore"),
+            &fresh_key("c5-trash-restore"),
+            Some(&fixture.token),
+            json!({}),
+        );
+        assert_eq!(restored.status, 200, "{}", restored.body);
+        assert!(
+            fixture
+                .store
+                .document_by_uuid(&fixture.uuid)
+                .unwrap()
+                .unwrap()
+                .deleted_at
+                .is_none()
+        );
+        assert_eq!(stored_text(&fixture.store, &fixture.uuid), "草稿正文");
+        assert_eq!(fixture.store.list_shares(&fixture.uuid).unwrap().len(), 1);
+        let empty = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/trash",
+            Some(&fixture.token),
+        );
+        assert!(
+            empty.body_json().unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // 同空间活文档已占用归一化路径时，恢复必须 409，不能覆盖活文档。
+        let occupied = call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &format!("/api/v1/spaces/{}/docs", fixture.space_id),
+            &fresh_key("c5-occupied-doc"),
+            Some(&fixture.token),
+            json!({"title": "冲突文档", "aliases": ["冲突文档.md"]}),
+        );
+        let occupied_uuid = occupied.body_json().unwrap()["doc_uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let duplicate = call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &format!("/api/v1/spaces/{}/docs", fixture.space_id),
+            &fresh_key("c5-duplicate-doc"),
+            Some(&fixture.token),
+            json!({"title": "冲突文档", "aliases": ["冲突文档.md"]}),
+        );
+        let duplicate_uuid = duplicate.body_json().unwrap()["doc_uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let deleted_duplicate = call_write(
+            &fixture.store,
+            &fixture.config,
+            "DELETE",
+            &format!("/api/v1/docs/{duplicate_uuid}"),
+            &fresh_key("c5-delete-duplicate"),
+            Some(&fixture.token),
+            json!({}),
+        );
+        assert_eq!(deleted_duplicate.status, 200);
+        let pending = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/trash",
+            Some(&fixture.token),
+        );
+        let pending_id = first_trash_id(&pending);
+        let clash = call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &format!("/api/v1/trash/{pending_id}/restore"),
+            &fresh_key("c5-trash-clash"),
+            Some(&fixture.token),
+            json!({}),
+        );
+        assert_eq!(clash.status, 409, "{}", clash.body);
+        assert!(clash.body.contains("路径"));
+
+        let purged = call_write(
+            &fixture.store,
+            &fixture.config,
+            "DELETE",
+            &format!("/api/v1/trash/{pending_id}"),
+            &fresh_key("c5-purge"),
+            Some(&fixture.token),
+            json!({}),
+        );
+        assert_eq!(purged.status, 200, "{}", purged.body);
+        let after = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/trash",
+            Some(&fixture.token),
+        );
+        assert!(
+            after.body_json().unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            fixture
+                .store
+                .document_by_uuid(&duplicate_uuid)
+                .unwrap()
+                .unwrap()
+                .deleted_at
+                .is_some()
+        );
+
+        let bad_limit = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/trash?limit=abc",
+            Some(&fixture.token),
+        );
+        assert_eq!(bad_limit.status, 400);
+        assert!(bad_limit.body.contains("limit"));
+
+        let usage = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/usage",
+            Some(&fixture.token),
+        );
+        assert_eq!(usage.status, 200, "{}", usage.body);
+        let report = usage.body_json().unwrap();
+        assert_eq!(report["trash_entries"], 0);
+        assert!(report["revisions"].as_u64().unwrap() > 0);
+        assert!(report["documents"].as_u64().unwrap() >= 2);
+        assert_eq!(
+            call_read(&fixture.store, &fixture.config, "/api/v1/usage", None).status,
+            401
+        );
+        assert_eq!(occupied_uuid.len(), 32);
+    }
+
+    /// 配额：文档/分享/历史上限都返回中文 413，历史超限不污染已合并正文。
+    #[test]
+    fn quotas_return_payload_too_large_without_partial_writes() {
+        let store = InMemoryCloudStore::new();
+        let config = c5_config(&[("MAZHA_CLOUD_MAX_DOCS_PER_SPACE", "1")]);
+        let token = register_and_login(&store, &config, "owner");
+        let space_id = create_space(&store, &config, &token, "c5-doc-quota");
+        let first = call_write(
+            &store,
+            &config,
+            "POST",
+            &format!("/api/v1/spaces/{space_id}/docs"),
+            &fresh_key("c5-quota-first"),
+            Some(&token),
+            json!({"title": "第一篇"}),
+        );
+        assert_eq!(first.status, 201);
+        let second = call_write(
+            &store,
+            &config,
+            "POST",
+            &format!("/api/v1/spaces/{space_id}/docs"),
+            &fresh_key("c5-quota-second"),
+            Some(&token),
+            json!({"title": "第二篇"}),
+        );
+        assert_eq!(second.status, 413, "{}", second.body);
+        assert!(second.body.contains("文档数"));
+        assert!(second.body.contains("上限"));
+
+        let shares = c5_fixture("c5-share-quota", &[("MAZHA_CLOUD_MAX_SHARES_PER_DOC", "1")]);
+        let first_share = call_write(
+            &shares.store,
+            &shares.config,
+            "POST",
+            &format!("/api/v1/docs/{}/shares", shares.uuid),
+            &fresh_key("c5-share-one"),
+            Some(&shares.token),
+            json!({}),
+        );
+        assert_eq!(first_share.status, 201);
+        let second_share = call_write(
+            &shares.store,
+            &shares.config,
+            "POST",
+            &format!("/api/v1/docs/{}/shares", shares.uuid),
+            &fresh_key("c5-share-two"),
+            Some(&shares.token),
+            json!({}),
+        );
+        assert_eq!(second_share.status, 413, "{}", second_share.body);
+        assert!(second_share.body.contains("分享数"));
+
+        let revisions = c5_fixture(
+            "c5-revision-quota",
+            &[("MAZHA_CLOUD_MAX_REVISIONS_PER_DOC", "1")],
+        );
+        assert_eq!(set_text(&revisions, "允许的一版", "第一版").status, 200);
+        let blocked = set_text(&revisions, "不该写入", "第二版");
+        assert_eq!(blocked.status, 413, "{}", blocked.body);
+        assert!(blocked.body.contains("历史版本"));
+        assert_eq!(stored_text(&revisions.store, &revisions.uuid), "允许的一版");
+        assert_eq!(revisions.store.count_revisions(&revisions.uuid).unwrap(), 1);
+    }
+
+    /// 限流：写请求按用户/IP 分桶返回 429 + Retry-After，公开分享提交与 metrics 不受影响。
+    #[test]
+    fn rate_limit_returns_retry_after_and_keeps_public_share_free() {
+        let fixture = c5_fixture("c5-rate", &[]);
+        let limited = c5_config(&[
+            ("MAZHA_CLOUD_RATE_LIMIT_PER_MIN", "1"),
+            ("MAZHA_CLOUD_RATE_LIMIT_BURST", "1"),
+        ]);
+        let credentials = json!({"username": "owner", "password": "password-123"});
+        let first = call_write(
+            &fixture.store,
+            &limited,
+            "POST",
+            "/api/v1/auth/login",
+            &fresh_key("c5-rate-first"),
+            None,
+            credentials.clone(),
+        );
+        assert_eq!(first.status, 200, "{}", first.body);
+        let blocked = call_write(
+            &fixture.store,
+            &limited,
+            "POST",
+            "/api/v1/auth/login",
+            &fresh_key("c5-rate-second"),
+            None,
+            credentials,
+        );
+        assert_eq!(blocked.status, 429, "{}", blocked.body);
+        assert_eq!(response_header(&blocked, "Retry-After"), "60");
+        assert!(blocked.body.contains("频繁"));
+
+        let shared = call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &format!("/api/v1/docs/{}/shares", fixture.uuid),
+            &fresh_key("c5-rate-share"),
+            Some(&fixture.token),
+            json!({"password": "口令-2026"}),
+        );
+        assert_eq!(shared.status, 201);
+        let share_token = shared.body_json().unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // 匿名桶已耗尽，但浏览器密码表单必须仍可提交，不能被写限流误伤。
+        let form = call_public(
+            &fixture.store,
+            &limited,
+            "POST",
+            &format!("/s/{share_token}"),
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            "password=%E5%8F%A3%E4%BB%A4-2026",
+        );
+        assert_eq!(form.status, 200, "{}", form.body);
+        assert!(!form.body.contains("输入分享密码"));
+
+        let metrics = call_read(&fixture.store, &limited, "/metrics", None);
+        assert_eq!(metrics.status, 200);
+        assert!(metrics.body.contains("mazha_cloud_up 1"));
     }
 }

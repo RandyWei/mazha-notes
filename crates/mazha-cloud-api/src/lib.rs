@@ -42,6 +42,8 @@ pub use import_export::{
 pub use model::{
     AccountStatus, Asset, AuditLog, CONTENT_PROTOCOL, CloudSpace, Credential, CredentialKind,
     DeletedEntity, DocBody, Document, Folder, InstanceConfig, KnowledgeBase, LocalAccount,
-    Revision, RunMode, ShareLink, SharePermission, SpaceRole, Trash, Visibility,
+    MAX_SEARCH_QUERY_CHARS, Revision, RevisionSummary, RunMode, SearchHit, SearchScope, ShareLink,
+    SharePermission, SpaceRole, Trash, TrashEntryView, UsageReport, Visibility,
+    validate_search_query,
 };
 pub use shares::{CreatedShare, hash_share_token, validate_share_request};

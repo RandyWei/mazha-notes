@@ -113,6 +113,7 @@ fn content_update_serde_keeps_base_state_vector_and_old_json_compatible() {
     let with_base = ContentUpdate {
         update_frames: vec!["Yjs 帧".as_bytes().to_vec(), vec![0xff, 0, 1]],
         base_state_vector: Some(vec![0x12, 0x34, 0xff]),
+        summary: None,
     };
     assert_roundtrip(&with_base);
     let json = serde_json::to_string(&with_base).unwrap();
@@ -126,6 +127,7 @@ fn content_update_serde_keeps_base_state_vector_and_old_json_compatible() {
         ContentUpdate {
             update_frames: vec![vec![1, 2, 255]],
             base_state_vector: None,
+            summary: None,
         }
     );
     let plain = serde_json::to_string(&old).unwrap();

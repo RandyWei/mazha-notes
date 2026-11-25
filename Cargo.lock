@@ -1735,6 +1735,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mazha-cloud-history"
+version = "0.1.0"
+dependencies = [
+ "mazha-cloud-api",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "mazha-cloud-import"
 version = "0.1.0"
 dependencies = [
@@ -1763,6 +1771,7 @@ dependencies = [
  "argon2",
  "bincode",
  "mazha-cloud-api",
+ "mazha-cloud-history",
  "mazha-cloud-import",
  "mazha-crdt",
  "mazha-export",
