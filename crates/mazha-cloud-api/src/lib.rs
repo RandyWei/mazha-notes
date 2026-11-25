@@ -8,6 +8,7 @@
 //! 的任何请求路径；本 crate 本身不启动线程、不读写文件、不访问环境变量。
 
 pub mod client;
+pub mod content;
 pub mod error;
 pub mod folder;
 pub mod id;
@@ -18,6 +19,11 @@ pub use client::{
     CloudClient, ContentUpdate, CreateDocumentRequest, CreateFolderRequest, CreateShareRequest,
     CreateSpaceRequest, DeviceCode, DeviceTokenRequest, LoginRequest, RegisterRequest,
     UpdateDocumentRequest, UpdateFolderRequest, UpdateSpaceRequest,
+};
+pub use content::{
+    MAX_CONTENT_FRAME_BYTES, MAX_CONTENT_FRAMES, MAX_STATE_VECTOR_BYTES, content_etag,
+    decode_state_vector_param, encode_state_vector_param, validate_content_frames,
+    validate_state_vector,
 };
 pub use error::CloudApiError;
 pub use folder::would_create_cycle;

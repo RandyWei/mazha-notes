@@ -7,6 +7,10 @@ license = "AGPL-3.0-or-later"
 description = "码札云空间 API 模型与传输无关接口（CLOUD-SPEC，纯 Rust）"
 
 [dependencies]
+# 云内容协议：since 状态向量的 base64url 无填充编解码
+base64 = "0.22"
+# 云内容协议：正文实体标签（SHA-256 弱标签）
+sha2 = "0.10"
 # 实体只做 serde 编解码，不绑定任何 HTTP / JSON 库之外的传输层
 serde = { version = "1", features = ["derive"] }
 # 与 mazha-core / mazha-crdt / mazha-store 保持同一主版本

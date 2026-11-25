@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use mazha_cloud_api::content_etag;
+
 use crate::error::{CloudError, Result};
 use crate::model::{
     AccountStatus, AuditEntry, Credential, DeviceAuthorization, Document, Folder,
@@ -76,10 +78,27 @@ pub trait CloudStore: Send + Sync {
     /// 删除文件夹及其子文件夹，后代文档落到空间根目录避免丢数据。
     fn delete_folder(&self, folder_id: &str) -> Result<()>;
 
-    /// 创建文档元数据。
+    /// 创建文档元数据；同时初始化空正文记录，供后续并发写锁定同一行。
     fn insert_document(&self, document: &Document) -> Result<()>;
     /// 按 doc_uuid 查文档。
     fn document_by_uuid(&self, doc_uuid: &str) -> Result<Option<Document>>;
+
+    /// 读取正文的全部帧（按写入顺序）与当前 etag；文档没有正文记录时返回 `None`。
+    ///
+    /// 帧字节不在存储层解释，由 HTTP 层用 `mazha-crdt` 重建文档后生成增量。
+    fn content_frames(&self, doc_uuid: &str) -> Result<Option<(Vec<Vec<u8>>, String)>>;
+    /// 原子追加正文帧，并在同一临界区/事务内替换 etag。
+    ///
+    /// `expected_etag` 为 `Some` 时必须与当前 etag 完全一致，否则返回 `Conflict`；
+    /// 传 `None` 表示客户端已显式确认覆盖云端。正文记录不存在返回 `NotFound`。
+    fn append_content_frames(
+        &self,
+        doc_uuid: &str,
+        frames: &[Vec<u8>],
+        expected_etag: Option<&str>,
+        new_etag: &str,
+    ) -> Result<()>;
+
     /// 列出空间下未删除的文档。
     fn list_documents(&self, space_id: &str) -> Result<Vec<Document>>;
     /// 更新文档标题/别名/位置/排序/修订号。
@@ -108,6 +127,14 @@ pub trait CloudStore: Send + Sync {
     ) -> Result<()>;
 }
 
+/// 内存正文记录：帧顺序即提交顺序，etag 覆盖状态向量与全部帧。
+struct MemoryDocBody {
+    /// 按提交顺序排列的全部 Yjs v1 帧。
+    frames: Vec<Vec<u8>>,
+    /// 服务端当前正文实体标签（`W/"<sha256>"`）。
+    etag: String,
+}
+
 /// 内存存储的全部状态；用单把 Mutex 保证同步并发下的原子性与顺序一致。
 #[derive(Default)]
 struct MemoryState {
@@ -129,6 +156,8 @@ struct MemoryState {
     folders: HashMap<String, Folder>,
     /// 文档 UUID → 文档。
     documents: HashMap<String, Document>,
+    /// 文档 UUID → 正文帧与 etag；与 documents 在同一把锁下变更。
+    doc_bodies: HashMap<String, MemoryDocBody>,
     /// 审计日志（追加顺序）。
     audits: Vec<AuditEntry>,
     /// 回收站快照。
@@ -353,6 +382,10 @@ impl CloudStore for InMemoryCloudStore {
         state
             .documents
             .retain(|_, document| document.space_id != space_id);
+        // 正文记录跟随文档元数据一起清理，避免删除空间后留下无主帧。
+        // 先取键集合再 retain，避免同一状态在闭包里被同时借为可变与不可变。
+        let remaining: Vec<String> = state.documents.keys().cloned().collect();
+        state.doc_bodies.retain(|uuid, _| remaining.contains(uuid));
         Ok(())
     }
 
@@ -499,11 +532,51 @@ impl CloudStore for InMemoryCloudStore {
         state
             .documents
             .insert(document.doc_uuid.clone(), document.clone());
+        // 正文与元数据在同一临界区创建：并发首次写入时一定能找到可锁定的记录。
+        state.doc_bodies.insert(
+            document.doc_uuid.clone(),
+            MemoryDocBody {
+                frames: Vec::new(),
+                etag: content_etag(&[], &[]),
+            },
+        );
         Ok(())
     }
 
     fn document_by_uuid(&self, doc_uuid: &str) -> Result<Option<Document>> {
         Ok(self.lock()?.documents.get(doc_uuid).cloned())
+    }
+
+    fn content_frames(&self, doc_uuid: &str) -> Result<Option<(Vec<Vec<u8>>, String)>> {
+        Ok(self
+            .lock()?
+            .doc_bodies
+            .get(doc_uuid)
+            .map(|body| (body.frames.clone(), body.etag.clone())))
+    }
+
+    fn append_content_frames(
+        &self,
+        doc_uuid: &str,
+        frames: &[Vec<u8>],
+        expected_etag: Option<&str>,
+        new_etag: &str,
+    ) -> Result<()> {
+        let mut state = self.lock()?;
+        // 先按 UUID 找到正文记录，再比对乐观锁：两步都在同一把锁内完成，
+        // 因此并发提交不会同时通过检查后再各自覆盖对方。
+        let body = state
+            .doc_bodies
+            .get_mut(doc_uuid)
+            .ok_or(CloudError::NotFound)?;
+        if expected_etag.is_some_and(|expected| expected != body.etag) {
+            return Err(CloudError::Conflict(
+                "正文已被其他请求更新，请重新拉取后重试".to_owned(),
+            ));
+        }
+        body.frames.extend_from_slice(frames);
+        body.etag = new_etag.to_owned();
+        Ok(())
     }
 
     fn list_documents(&self, space_id: &str) -> Result<Vec<Document>> {

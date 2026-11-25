@@ -1661,8 +1661,21 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 name = "mazha-cloud-api"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mazha-cloud-local"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "mazha-cloud-api",
+ "mazha-crdt",
+ "serde",
  "thiserror 2.0.21",
 ]
 
@@ -1671,7 +1684,9 @@ name = "mazha-cloud-server"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "bincode",
  "mazha-cloud-api",
+ "mazha-crdt",
  "postgres",
  "rand_core 0.6.4",
  "serde",

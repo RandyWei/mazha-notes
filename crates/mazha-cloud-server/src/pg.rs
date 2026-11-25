@@ -3,6 +3,7 @@
 //! 迁移只增不删、幂等执行；正文帧字段是 bytea，为 C2 内容协议预留。
 //! 角色、防环、搜索过滤在应用层完成，SQL 只负责持久化与索引查询。
 
+use mazha_cloud_api::content_etag;
 use postgres::error::SqlState;
 use postgres::types::Json;
 use postgres::{Client, NoTls, Row};
@@ -178,6 +179,24 @@ fn document_from_row(row: &Row) -> Result<Document> {
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     })
+}
+
+/// 把整批帧编码进 doc_bodies.frame（bytea）；列只有一根 bytea，不新增迁移列。
+///
+/// # Errors
+/// bincode 序列化失败（理论上不会发生）映射为存储错误。
+fn encode_frames(frames: &[Vec<u8>]) -> Result<Vec<u8>> {
+    bincode::serialize(frames)
+        .map_err(|error| CloudError::Storage(format!("正文帧编码失败：{error}")))
+}
+
+/// 从 doc_bodies.frame 还原帧顺序；历史脏数据不允许被当成空正文静默接受。
+///
+/// # Errors
+/// bincode 解码失败映射为存储错误，避免客户端拿到无法解释的帧序列。
+fn decode_frames(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+    bincode::deserialize(bytes)
+        .map_err(|error| CloudError::Storage(format!("正文帧解码失败：{error}")))
 }
 
 /// 行 → 审计条目。
@@ -618,7 +637,8 @@ impl CloudStore for PgStore {
 
     fn insert_document(&self, document: &Document) -> Result<()> {
         let mut client = self.lock()?;
-        client
+        let mut transaction = client.transaction()?;
+        transaction
             .execute(
                 "INSERT INTO documents (doc_uuid, space_id, folder_id, title, aliases, head,
                     revision, sort_order, deleted_at, created_at, updated_at)
@@ -638,6 +658,21 @@ impl CloudStore for PgStore {
                 ],
             )
             .map_err(|error| map_write_error(error, "文档 UUID 已存在"))?;
+        // 建元数据时同步建空正文行：首次写入也能直接 SELECT ... FOR UPDATE，
+        // 不需要先插入再回滚，避免并发首写出现两行或互相等锁。
+        transaction
+            .execute(
+                "INSERT INTO doc_bodies (doc_uuid, frame, etag, updated_at)
+                 VALUES ($1, $2, $3, $4)",
+                &[
+                    &document.doc_uuid,
+                    &encode_frames(&[])?,
+                    &content_etag(&[], &[]),
+                    &document.updated_at,
+                ],
+            )
+            .map_err(|error| map_write_error(error, "文档 UUID 已存在"))?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -648,6 +683,66 @@ impl CloudStore for PgStore {
             .as_ref()
             .map(document_from_row)
             .transpose()
+    }
+
+    fn content_frames(&self, doc_uuid: &str) -> Result<Option<(Vec<Vec<u8>>, String)>> {
+        let mut client = self.lock()?;
+        client
+            .query_opt(
+                "SELECT frame, etag FROM doc_bodies WHERE doc_uuid = $1",
+                &[&doc_uuid],
+            )?
+            .map(|row| {
+                let etag: String = row.get("etag");
+                Ok((decode_frames(&row.get::<_, Vec<u8>>("frame"))?, etag))
+            })
+            .transpose()
+    }
+
+    fn append_content_frames(
+        &self,
+        doc_uuid: &str,
+        frames: &[Vec<u8>],
+        expected_etag: Option<&str>,
+        new_etag: &str,
+    ) -> Result<()> {
+        let mut client = self.lock()?;
+        let mut transaction = client.transaction()?;
+        // 兼容 C1 留下的只有元数据、没有正文行的文档：在事务内补一行空正文。
+        // ON CONFLICT DO NOTHING 让多实例并发首写时只有一行可供后续锁定。
+        transaction.execute(
+            "INSERT INTO doc_bodies (doc_uuid, frame, etag, updated_at)
+             SELECT d.doc_uuid, $2, $3, d.updated_at FROM documents d WHERE d.doc_uuid = $1
+             ON CONFLICT (doc_uuid) DO NOTHING",
+            &[&doc_uuid, &encode_frames(&[])?, &content_etag(&[], &[])],
+        )?;
+        // 行锁与 etag 比较必须在同一事务内：另一个连接若先提交，这里会看到新 etag 并拒绝。
+        let row = transaction
+            .query_opt(
+                "SELECT frame, etag FROM doc_bodies WHERE doc_uuid = $1 FOR UPDATE",
+                &[&doc_uuid],
+            )?
+            .ok_or(CloudError::NotFound)?;
+        let current_etag: String = row.get("etag");
+        if expected_etag.is_some_and(|expected| expected != current_etag) {
+            return Err(CloudError::Conflict(
+                "正文已被其他请求更新，请重新拉取后重试".to_owned(),
+            ));
+        }
+        let mut all_frames = decode_frames(&row.get::<_, Vec<u8>>("frame"))?;
+        all_frames.extend_from_slice(frames);
+        let rows = transaction.execute(
+            "UPDATE doc_bodies SET frame = $2, etag = $3, updated_at = $4 WHERE doc_uuid = $1",
+            &[
+                &doc_uuid,
+                &encode_frames(&all_frames)?,
+                &new_etag,
+                &crate::model::now_secs(),
+            ],
+        )?;
+        require_rows(rows)?;
+        transaction.commit()?;
+        Ok(())
     }
 
     fn list_documents(&self, space_id: &str) -> Result<Vec<Document>> {

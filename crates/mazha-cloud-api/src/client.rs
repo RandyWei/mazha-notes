@@ -151,6 +151,12 @@ pub struct UpdateDocumentRequest {
 pub struct ContentUpdate {
     /// Yjs v1 更新帧序列；服务端用 `mazha-crdt` 两阶段校验后合并。
     pub update_frames: Vec<Vec<u8>>,
+    /// 客户端编辑前看到的服务端状态向量，用于乐观并发检测。
+    ///
+    /// `None` 仅表示首次写入或用户已显式确认覆盖云端；缺省反序列化为 `None`
+    /// 以保持旧 JSON 兼容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_state_vector: Option<Vec<u8>>,
 }
 
 /// 创建文档分享请求（`POST /api/v1/docs/{uuid}/shares`）。
@@ -367,10 +373,13 @@ pub trait CloudClient {
 
     /// 拉取内容状态向量与缺失帧（`GET /api/v1/docs/{uuid}/content`）。
     ///
-    /// `since` 为上次保存的状态向量字节；`None` 表示请求全量。
+    /// `since` 为上次保存的状态向量字节，HTTP 适配层必须用
+    /// `encode_state_vector_param` 编码为 base64url **无填充**查询参数；
+    /// `None`/空串表示请求全量。返回的 `DocBody.state_vector` 是服务端当前
+    /// 状态向量，可原样传给下次调用。
     ///
     /// # Errors
-    /// 坏状态向量返回 `BadRequest`，无权限返回 `Forbidden`。
+    /// 非法或超长的 since 状态向量返回 `BadRequest`（400），无权限返回 `Forbidden`。
     fn get_content(
         &self,
         doc_uuid: &DocUuid,
@@ -379,8 +388,13 @@ pub trait CloudClient {
 
     /// 提交 Yjs v1 更新帧（`POST /api/v1/docs/{uuid}/content`）。
     ///
+    /// `req.base_state_vector` 为客户端编辑前看到的服务端状态向量：若服务端
+    /// 在该基线之后已有新帧（或 etag 不匹配），说明客户端漏拉远端更新，必须先
+    /// 拉取并让用户显式确认，不得静默覆盖。
+    ///
     /// # Errors
-    /// 坏帧整批拒绝返回 `BadRequest`，配额超限返回 `PayloadTooLarge`。
+    /// 空批次/坏帧整批拒绝返回 `BadRequest`（400），单帧超限返回
+    /// `PayloadTooLarge`（413），基线过期或 etag 不匹配返回 `Conflict`（409）。
     fn post_content(
         &self,
         doc_uuid: &DocUuid,
