@@ -259,16 +259,17 @@ bash scripts/verify-local-only.sh
 
 **怎么制造**
 
-1. 在云端建文档并提交 Yjs v1 更新帧；桌面、`mazha-ffi` 移动端与 Web（只读页）分别登录同一本地账号读取。
-2. 让一端离线修改，联网后再读；用 `?since=<state-vector>` 拉增量。
+1. 在云端建文档并提交两批 Yjs v1 更新帧（含中文与 CRLF）；用 `mazha-cloud-api` 的 `encode_state_vector_param` 把第一批后的状态向量编码为 `?since=`，再拉取增量。
+2. 用 `mazha-cloud-local::LocalCache` 在另两个「客户端」实例中分别应用拉取结果（桌面/移动/Web 的真实 UI 分别由 C6/Phase 6/C4 阶段接入）；让一端离线修改进入 outbox，联网推送后再拉。
 
 **期望现象**
 
-- 三端读到同一 `doc_uuid` 的当前合并结果，CJK/CRLF 保真；任一客户端不在线也不影响云端文档存在；增量只补缺失帧。
+- 三个客户端实例对同一 `doc_uuid` 读到相同的当前合并文本，CJK/CRLF 保真且任一客户端不在线不影响云端文档存在；`?since=` 只返回缺失帧，`state_vector` 与 `etag` 三端一致。
+- 正文只含 Markdown 源文本，不混入元数据/权限/分享 token；坏帧提交返回 400 且服务端帧与 etag 零改动。
 
 **失败判定**
 
-- 某端内容不同或缺字、必须某端在线才能读、正文混入元数据/权限/分享 token → C4 失败。
+- 某端内容不同或缺字、必须某端在线才能读、增量返回重复帧、坏帧被部分应用、正文混入元数据/权限/分享 token → C4 失败。
 
 ### C5 单文件 / 文件夹 / zip 导入：dry-run、重名、附件改写
 
@@ -383,17 +384,17 @@ bash scripts/verify-local-only.sh
 
 **怎么制造**
 
-1. 两端同读一文档后断网，各自离线编辑；联网后推送，用坏 Yjs 帧与过期 revision 制造冲突。
-2. 首次把本地目录绑定到云知识库时制造同名文件；检查是否读写 `.mazha/sync-state.bin`。
+1. 两端同读一文档后断网，各自离线编辑并调用 `LocalCache::stage_local_edit` 入 `cloud-outbox.bin`；联网后一端先推送，另一端用过期 `base_state_vector` 推送；再提交一批含坏帧的请求。
+2. 首次把本地目录绑定到云知识库时制造同名文件；检查落盘文件清单是否只有 `cloud-map.bin`/`cloud-outbox.bin`/`cloud-cache.bin`。
 
 **期望现象**
 
-- 离线编辑进 `mazha-cloud-local` 的新 outbox，联网后由 `mazha-crdt` 两阶段校验合并；坏帧整批拒绝、零改动；冲突/覆盖须显式确认，不静默丢数据。
-- 首次绑定给用户「导入本地 / 采用云端 / 保留副本」三选一；不复用 D104 横幅与旧状态文件，不读写 `*.ws`/`.mazha/sync-state.bin`。
+- 离线编辑先进新 outbox，联网后由 `mazha-crdt` 两阶段校验合并；坏帧整批 400 且服务端帧/etag 零改动；过期 `base_state_vector` 返回 409 并要求先拉取、显式确认（返回冲突计划，不静默推送）。
+- 首次绑定必须显式给 `ImportLocal`/`AdoptCloud`/`KeepCopy` 三选一，库自身不覆盖任一侧；不复用 D104 横幅与旧状态文件，不读写 `*.ws`/`.mazha/sync-state.bin`。
 
 **失败判定**
 
-- 静默覆盖或静默选择、坏帧被部分应用、旧状态文件被读写、冲突不提示 → C11 失败。
+- 静默覆盖或静默选择、坏帧被部分应用、过期版本仍静默写入、旧状态文件被读写、冲突不提示 → C11 失败。
 
 ### C12 本地目录 / zip 导入云端（`mzctl import-local`）
 

@@ -7,8 +7,12 @@ license = "AGPL-3.0-or-later"
 description = "码札云空间同步服务端（实例发现、本地账号、知识库与多级文件夹 CRUD，C1）"
 
 [dependencies]
-# 复用冻结的云 API 模型：实例发现字段、角色枚举与幂等键只有一份定义。
+# 复用冻结的云 API 模型：内容帧约束、DocBody/ContentUpdate 与幂等键只有一份定义。
 mazha-cloud-api = { path = "../mazha-cloud-api" }
+# 正文两阶段解码/增量只依赖 yrs 核心，复用同一套 CRDT 语义。
+mazha-crdt = { path = "../mazha-crdt" }
+# doc_bodies.frame 是单个 bytea：用 bincode 序列化整个 Vec<Vec<u8>> 及顺序。
+bincode = "1.3"
 # 同步 PostgreSQL 客户端：服务端保持同步风格，核心 crate 不引入 async/GUI。
 postgres = { version = "0.19", features = ["with-serde_json-1"] }
 tiny_http = "0.12"

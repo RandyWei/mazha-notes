@@ -1,10 +1,10 @@
 //! serde 编解码回归测试：验证冻结字段名、中文内容与二进制帧的完整往返。
 
 use mazha_cloud_api::{
-    AccountStatus, Asset, AuditLog, CONTENT_PROTOCOL, CloudSpace, Credential, CredentialKind,
-    DeletedEntity, DocBody, DocUuid, Document, Folder, FolderId, InstanceConfig, KnowledgeBase,
-    LocalAccount, Revision, RunMode, ShareLink, SharePermission, SpaceId, SpaceRole, Trash, UserId,
-    Visibility,
+    AccountStatus, Asset, AuditLog, CONTENT_PROTOCOL, CloudSpace, ContentUpdate, Credential,
+    CredentialKind, DeletedEntity, DocBody, DocUuid, Document, Folder, FolderId, InstanceConfig,
+    KnowledgeBase, LocalAccount, Revision, RunMode, ShareLink, SharePermission, SpaceId, SpaceRole,
+    Trash, UserId, Visibility,
 };
 
 fn ids() -> (UserId, SpaceId, FolderId, DocUuid) {
@@ -87,6 +87,7 @@ fn document_body_and_revision_roundtrip_binary_frames() {
     };
     let body = DocBody {
         doc_uuid,
+        state_vector: vec![0x9a, 0xbc, 0xff],
         update_frames: vec![vec![0, 1, 2, 255], b"Yjs v1 \xE4\xB8\xAD".to_vec()],
         etag: "etag-中文".to_owned(),
     };
@@ -103,7 +104,36 @@ fn document_body_and_revision_roundtrip_binary_frames() {
     assert_roundtrip(&revision);
     let json = serde_json::to_string(&body).unwrap();
     assert!(json.contains("\"update_frames\""));
+    assert!(json.contains("\"state_vector\""));
     assert!(json.contains("\"etag\""));
+}
+
+#[test]
+fn content_update_serde_keeps_base_state_vector_and_old_json_compatible() {
+    let with_base = ContentUpdate {
+        update_frames: vec!["Yjs 帧".as_bytes().to_vec(), vec![0xff, 0, 1]],
+        base_state_vector: Some(vec![0x12, 0x34, 0xff]),
+    };
+    assert_roundtrip(&with_base);
+    let json = serde_json::to_string(&with_base).unwrap();
+    assert!(json.contains("\"base_state_vector\""));
+    assert!(json.contains("\"update_frames\""));
+
+    // 旧客户端 JSON 没有 base_state_vector，必须反序列化为 None（显式确认语义）。
+    let old: ContentUpdate = serde_json::from_str(r#"{"update_frames":[[1,2,255]]}"#).unwrap();
+    assert_eq!(
+        old,
+        ContentUpdate {
+            update_frames: vec![vec![1, 2, 255]],
+            base_state_vector: None,
+        }
+    );
+    let plain = serde_json::to_string(&old).unwrap();
+    assert!(
+        !plain.contains("base_state_vector"),
+        "None 字段不应写入 JSON"
+    );
+    assert_roundtrip(&old);
 }
 
 #[test]

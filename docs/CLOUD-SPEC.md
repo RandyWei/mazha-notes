@@ -160,6 +160,28 @@ N1 实时多人光标/选区协作；N2 组织/团队/审批流；N3 首版云�
 5. 首次把本地目录绑定到云知识库时必须让用户选「导入本地 / 采用云端 / 保留副本」，绝不静默覆盖（G9）。
 6. **明确删除项（D122 经 D131 修订，D126）**：不沿用 `MZS0` wire、九种消息、`/sync/v0/*` 旧路由、工作区 ID / 设备 ID、服务端游标、墓碑中继与 GC、旧快照确认路径、旧 token 语义；不读不迁 `*.ws` 与 `*.mazha/sync-state.bin`。只保留 Yjs v1 帧、坏帧两阶段校验与「不静默丢数据」原则（见 ADR-006）。
 
+### 5.1 wire 细节（D132，C2 冻结）
+
+- `since` 查询参数：服务端当前状态向量字节的 **base64url 无填充**字符串；`None`/空串表示全量拉取。客户端用 `mazha-cloud-api::encode_state_vector_param` 编码，服务端用 `decode_state_vector_param` 解码并校验长度。
+- `DocBody`：`doc_uuid` + `state_vector`（服务端当前 Yjs v1 状态向量字节）+ `update_frames`（相对 `since` 缺失的帧；全量拉取时为完整帧）+ `etag`（对状态向量与全部已存帧计算的 SHA-256 弱标签 `W/"<hex>"`）。`POST` 响应回显本次接受的新帧与最新状态向量/etag。
+- `ContentUpdate`：`update_frames`（Yjs v1 帧数组）+ `base_state_vector`（客户端编辑前看到的版本，`None` 仅用于首次/显式确认写入）。
+- 单次提交上限：最多 64 帧，单帧最大 1 MiB（超限 413）。
+
+### 5.2 两阶段校验与乐观并发（D132）
+
+1. **第一阶段**：API 层做帧数/长度结构校验；服务端在 `CrdtDoc::fork()` 的暂存副本上逐帧解码并应用，任何坏帧整批返回 400，存储零改动。
+2. **第二阶段**：用暂存文档计算 `base_state_vector` 之后的增量；增量非空说明客户端漏拉远端帧 → 409（提示先拉取并显式确认）；提交前在存储层再比对 `etag`，不匹配同样 409。成功写入后返回新 `DocBody`。
+3. 正文帧按写入顺序持久化（bincode 编码的 `Vec<Vec<u8>>` 存入 `doc_bodies.frame` bytea）；读取时重建 `CrdtDoc` 计算状态向量，不另设状态列。幂等键仍覆盖 `POST`，同键重试回放首次响应。
+
+### 5.3 本地状态文件（D132）
+
+- `mazha-cloud-local` 纯 Rust（无 GUI/async/网络/线程）管理三类新文件，均在配置目录下 temp + rename 原子写入：
+  - `cloud-map.bin`：工作区相对路径 ↔ 稳定 `DocUuid` 绑定；
+  - `cloud-outbox.bin`：离线编辑的 Yjs 帧队列，联网后按 `base_state_vector` 推送；
+  - `cloud-cache.bin`：每篇文档的本地 CRDT 全量帧、状态向量与 etag 缓存。
+- 首次把本地目录绑定到云知识库时，调用方必须显式选 `ImportLocal`（导入本地）/ `AdoptCloud`（采用云端）/ `KeepCopy`（保留副本）；库只生成计划与冲突提示，绝不静默覆盖任一侧。
+- 任何情况下都不读写 `*.ws`、`.mazha/sync-state.bin` 或旧 D104 横幅；Local-only 模式不构造该 crate、不产生这些文件。
+
 ---
 
 ## 6. 分享契约（仅文档级、实时、只读）

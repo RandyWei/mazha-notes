@@ -4,7 +4,11 @@
 //! 请求；`serve` 负责 tiny_http 适配、请求体上限与响应写回。所有权限在服务端强制，
 //! 客户端 UI 禁用不是安全边界（D123）。
 
-use mazha_cloud_api::{CONTENT_PROTOCOL, IdempotencyKey};
+use mazha_cloud_api::{
+    CONTENT_PROTOCOL, ContentUpdate, DocBody, DocUuid, IdempotencyKey, content_etag,
+    decode_state_vector_param, validate_content_frames, validate_state_vector,
+};
+use mazha_crdt::CrdtDoc;
 use std::io::Read;
 use tiny_http::{Header, Response, Server};
 
@@ -28,6 +32,7 @@ const CAPABILITIES: &[&str] = &[
     "device-code",
     "pat",
     "audit",
+    "content",
 ];
 const DEVICE_CODE_TTL_SECONDS: i64 = 600;
 const SESSION_TTL_SECONDS: i64 = 30 * 24 * 3600;
@@ -499,6 +504,8 @@ fn dispatch(request: &HttpRequest, context: &RequestContext<'_>) -> HttpResponse
             patch_doc(request, context, id, uuid)
         }
         ("GET", ["api", "v1", "docs", uuid]) => get_doc(request, context, uuid),
+        ("GET", ["api", "v1", "docs", uuid, "content"]) => get_content(request, context, uuid),
+        ("POST", ["api", "v1", "docs", uuid, "content"]) => post_content(request, context, uuid),
         ("DELETE", ["api", "v1", "docs", uuid]) => delete_doc(request, context, uuid),
         ("GET", ["api", "v1", "search"]) => search(request, context),
         ("GET", ["metrics"]) => Ok(HttpResponse::text(200, "mazha_cloud_up 1\n")),
@@ -1370,6 +1377,168 @@ fn search(request: &HttpRequest, context: &RequestContext<'_>) -> Result<HttpRes
     ))
 }
 
+/// 从存储帧重建 CRDT 文档；帧来自服务端自身存储，解码失败属于数据损坏。
+///
+/// # Errors
+/// 任一帧不是合法 Yjs v1 更新时映射为存储错误，不把坏帧回传给客户端。
+fn rebuild_doc(frames: &[Vec<u8>]) -> Result<CrdtDoc> {
+    let mut doc = CrdtDoc::new();
+    for frame in frames {
+        doc.apply_update(frame)
+            .map_err(|error| CloudError::Storage(format!("服务端正文帧无法解码：{error}")))?;
+    }
+    Ok(doc)
+}
+
+/// 读取正文帧与 etag；没有正文行的旧文档按空正文处理，etag 与空输入一致。
+fn stored_body(store: &dyn CloudStore, doc_uuid: &str) -> Result<(Vec<Vec<u8>>, String)> {
+    Ok(store
+        .content_frames(doc_uuid)?
+        .unwrap_or_else(|| (Vec::new(), content_etag(&[], &[]))))
+}
+
+/// 序列化冻结的 `DocBody`：避免服务端另建响应结构导致字段漂移。
+fn content_response(
+    doc_uuid: &str,
+    state_vector: Vec<u8>,
+    update_frames: Vec<Vec<u8>>,
+    etag: String,
+) -> Result<HttpResponse> {
+    let body = DocBody {
+        doc_uuid: DocUuid::new(doc_uuid)?,
+        state_vector,
+        update_frames,
+        etag,
+    };
+    Ok(HttpResponse::json(200, &serde_json::to_value(body)?))
+}
+
+/// 读取文档正文：只读角色可见；`since` 为客户端已知状态向量，返回其后的增量帧。
+///
+/// 空 `since`（或缺省）等价于全量拉取；空增量不放入帧数组，避免客户端把空帧
+/// 当成一次合法提交。
+fn get_content(
+    request: &HttpRequest,
+    context: &RequestContext<'_>,
+    uuid: &str,
+) -> Result<HttpResponse> {
+    let auth = authenticate(request, context)?;
+    let document = context
+        .store
+        .document_by_uuid(uuid)?
+        .ok_or(CloudError::NotFound)?;
+    require_role(
+        context,
+        &auth.user.user_id,
+        &document.space_id,
+        SpaceRole::Reader,
+    )?;
+    let (frames, etag) = stored_body(context.store, uuid)?;
+    let doc = rebuild_doc(&frames)?;
+    let since = request.query_param("since").filter(|raw| !raw.is_empty());
+    let update_frames = match since {
+        None => one_nonempty_frame(doc.encode_update()),
+        Some(raw) => {
+            let sv = decode_state_vector_param(&raw)?;
+            validate_state_vector(&sv)?;
+            let diff = doc.encode_diff(&sv).map_err(|error| {
+                CloudError::BadRequest(format!("since 状态向量不是合法的 Yjs v1 编码：{error}"))
+            })?;
+            one_nonempty_frame(diff)
+        }
+    };
+    content_response(uuid, doc.state_vector(), update_frames, etag)
+}
+
+/// 判断 Yjs v1 更新是否包含真实变更。
+///
+/// yrs 0.28 对「无变化」的差量仍返回两个字节 `Update::EMPTY_V1 = [0, 0]`，
+/// 因此不能只看长度非零，否则会把「客户端已是最新」误判为漏拉远端帧。
+fn has_crdt_changes(update: &[u8]) -> bool {
+    !matches!(update, [] | [0, 0])
+}
+
+/// 无内容变化的差量不进入响应帧数组，因为空帧不是合法的后续提交。
+fn one_nonempty_frame(frame: Vec<u8>) -> Vec<Vec<u8>> {
+    if has_crdt_changes(&frame) {
+        vec![frame]
+    } else {
+        Vec::new()
+    }
+}
+
+/// 提交正文更新：两阶段校验 + 乐观并发 + 原子提交（CLOUD-SPEC §5.2）。
+///
+/// 第一阶段只做结构与 CRDT 解码校验，在 `current.fork()` 的暂存副本上逐帧应用；
+/// 任何坏帧都整批 400，此时存储与审计均零改动。第二阶段先用当前文档的
+/// `encode_diff(base_state_vector)` 检查客户端是否漏拉远端帧（漏拉 409），再用
+/// 存储 etag 作为 CAS 条件写入。幂等键由 `handle_request` 统一处理：同键重试
+/// 直接回放首次响应，不会重复追加帧。
+fn post_content(
+    request: &HttpRequest,
+    context: &RequestContext<'_>,
+    uuid: &str,
+) -> Result<HttpResponse> {
+    let auth = authenticate(request, context)?;
+    let document = context
+        .store
+        .document_by_uuid(uuid)?
+        .ok_or(CloudError::NotFound)?;
+    require_role(
+        context,
+        &auth.user.user_id,
+        &document.space_id,
+        SpaceRole::Editor,
+    )?;
+    // 旧请求没有 base_state_vector 时反序列化为 None，表示显式覆盖云端。
+    let update: ContentUpdate = serde_json::from_slice(&request.body)?;
+    validate_content_frames(&update.update_frames)?;
+    if let Some(sv) = update.base_state_vector.as_deref() {
+        validate_state_vector(sv)?;
+    }
+
+    let (old_frames, old_etag) = stored_body(context.store, uuid)?;
+    let current = rebuild_doc(&old_frames)?;
+    let mut staged = current.fork();
+    // 第一阶段：暂存副本的变更绝不写回存储，坏帧整批拒绝且状态不变。
+    for (index, frame) in update.update_frames.iter().enumerate() {
+        staged.apply_update(frame).map_err(|error| {
+            CloudError::BadRequest(format!(
+                "第 {} 帧不是合法的 Yjs v1 更新：{error}",
+                index + 1
+            ))
+        })?;
+    }
+
+    // 第二阶段：用当前文档判断客户端基准是否落后，再用 etag 做 CAS。
+    // 显式传 None 只跳过基准检查，etag 检查仍然执行，避免静默覆盖并发写入。
+    if let Some(sv) = update.base_state_vector.as_deref() {
+        let missed = current.encode_diff(sv).map_err(|error| {
+            CloudError::BadRequest(format!("base_state_vector 不是合法的 Yjs v1 编码：{error}"))
+        })?;
+        if has_crdt_changes(&missed) {
+            return Err(CloudError::Conflict(
+                "本地版本落后于服务端，请先拉取缺失内容并显式确认覆盖云端后重试".to_owned(),
+            ));
+        }
+    }
+    let mut all_frames = old_frames;
+    all_frames.extend_from_slice(&update.update_frames);
+    let state_vector = staged.state_vector();
+    let new_etag = content_etag(&state_vector, &all_frames);
+    context
+        .store
+        .append_content_frames(uuid, &update.update_frames, Some(&old_etag), &new_etag)?;
+    write_audit(
+        context,
+        Some(&auth.user.user_id),
+        "document.content.update",
+        uuid,
+        request,
+    );
+    content_response(uuid, state_vector, update.update_frames, new_etag)
+}
+
 /// 把解耦响应写回 tiny_http；请求体按配置上限截断，避免内存耗尽。
 pub fn serve(config: Config, store: Box<dyn CloudStore>) -> Result<()> {
     let server =
@@ -1425,6 +1594,10 @@ mod tests {
     use super::{Config, HttpRequest, HttpResponse, RequestContext, handle_request};
     use crate::model::{SpaceRole, new_id};
     use crate::store::{CloudStore, InMemoryCloudStore};
+    use mazha_cloud_api::{
+        ContentUpdate, DocBody, MAX_CONTENT_FRAME_BYTES, content_etag, encode_state_vector_param,
+    };
+    use mazha_crdt::CrdtDoc;
     use serde_json::{Value, json};
 
     /// 测试配置：可选开放注册、可选托管标记，均不依赖进程环境。
@@ -1552,7 +1725,7 @@ mod tests {
         assert!(
             body["capabilities"]
                 .as_array()
-                .is_some_and(|items| !items.is_empty())
+                .is_some_and(|items| items.iter().any(|item| item == "content"))
         );
         let health = handle_request(&HttpRequest::new("GET", "/healthz", &[], ""), &context);
         assert_eq!(health.status, 200);
@@ -2235,5 +2408,488 @@ mod tests {
             .status,
             200
         );
+    }
+
+    /// 内容测试夹具：注册所有者、建空间与空文档，返回可直接调用的编辑 token。
+    struct ContentFixture {
+        /// 与路由共享的内存存储。
+        store: InMemoryCloudStore,
+        /// 不依赖进程环境的配置。
+        config: Config,
+        /// 文档所有者的 session token。
+        token: String,
+        /// 新创建的空文档 UUID。
+        uuid: String,
+    }
+
+    /// 构造内容协议测试夹具，并确认建文档时正文行已初始化为空。
+    fn content_fixture() -> ContentFixture {
+        let store = InMemoryCloudStore::new();
+        // 夹具允许注册第二个用户，便于越权用例验证 403 不泄露正文。
+        let config = test_config(true, false);
+        let token = register_and_login(&store, &config, "owner");
+        let space_id = create_space(&store, &config, &token, "content-space");
+        let created = call_write(
+            &store,
+            &config,
+            "POST",
+            &format!("/api/v1/spaces/{space_id}/docs"),
+            &fresh_key("content-doc"),
+            Some(&token),
+            json!({"title": "正文测试"}),
+        );
+        assert_eq!(created.status, 201, "{}", created.body);
+        let uuid = created.body_json().unwrap()["doc_uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (frames, etag) = store.content_frames(&uuid).unwrap().unwrap();
+        assert!(frames.is_empty(), "新文档不应带历史帧");
+        assert_eq!(
+            etag,
+            content_etag(&[], &[]),
+            "空正文必须用冻结算法计算 etag"
+        );
+        ContentFixture {
+            store,
+            config,
+            token,
+            uuid,
+        }
+    }
+
+    /// 在本地 CRDT 上追加一段文本，返回本次增量帧与编辑前的状态向量。
+    fn push_frame(doc: &mut CrdtDoc, chunk: &str) -> (Vec<u8>, Vec<u8>) {
+        let base = doc.state_vector();
+        doc.push(chunk).expect("本地插入应成功");
+        let frame = doc.encode_diff(&base).expect("本地差量应可编码");
+        (frame, base)
+    }
+
+    /// 用冻结的 ContentUpdate 序列化请求体，避免测试手写字段遗漏 base_state_vector。
+    fn post_content_request(
+        fixture: &ContentFixture,
+        frames: Vec<Vec<u8>>,
+        base: Option<Vec<u8>>,
+        key: &str,
+    ) -> HttpResponse {
+        let update = ContentUpdate {
+            update_frames: frames,
+            base_state_vector: base,
+        };
+        let body = serde_json::to_value(update).expect("ContentUpdate 必须可序列化");
+        call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &format!("/api/v1/docs/{}/content", fixture.uuid),
+            key,
+            Some(&fixture.token),
+            body,
+        )
+    }
+
+    /// 读取正文，`since` 为已编码的 base64url 状态向量。
+    fn get_content_request(fixture: &ContentFixture, since: Option<&str>) -> HttpResponse {
+        let path = match since {
+            Some(param) => format!("/api/v1/docs/{}/content?since={param}", fixture.uuid),
+            None => format!("/api/v1/docs/{}/content", fixture.uuid),
+        };
+        call_read(&fixture.store, &fixture.config, &path, Some(&fixture.token))
+    }
+
+    /// 把响应解析为冻结的 DocBody，验证与客户端模型没有字段漂移。
+    fn parse_body(response: &HttpResponse) -> DocBody {
+        serde_json::from_str(&response.body).expect("响应必须可解析为 DocBody")
+    }
+
+    /// 从帧数组还原文档，用于验证 CJK/CRLF 在传输后逐字保真。
+    fn decode_frames(frames: &[Vec<u8>]) -> CrdtDoc {
+        let mut doc = CrdtDoc::new();
+        for frame in frames {
+            doc.apply_update(frame).expect("响应帧必须可解码");
+        }
+        doc
+    }
+
+    /// 全量拉取与 since 增量都要保留中文、CRLF 和帧顺序；etag 不随拉取方式变化。
+    #[test]
+    fn content_full_and_since_incremental_preserve_cjk_crlf() {
+        let fixture = content_fixture();
+        let mut local = CrdtDoc::new();
+        let (first, _empty_sv) = push_frame(&mut local, "# 标题\r\n中文段落\r\n");
+        let created = post_content_request(
+            &fixture,
+            vec![first.clone()],
+            None,
+            &fresh_key("content-first"),
+        );
+        assert_eq!(created.status, 200, "{}", created.body);
+        assert_eq!(parse_body(&created).update_frames, vec![first.clone()]);
+
+        let (second, before_second) = push_frame(&mut local, "第二行：中文与 CRLF\r\n");
+        let appended = post_content_request(
+            &fixture,
+            vec![second.clone()],
+            Some(before_second.clone()),
+            &fresh_key("content-second"),
+        );
+        assert_eq!(appended.status, 200, "{}", appended.body);
+
+        let full = parse_body(&get_content_request(&fixture, None));
+        let expected = "# 标题\r\n中文段落\r\n第二行：中文与 CRLF\r\n";
+        assert_eq!(full.doc_uuid.as_str(), fixture.uuid);
+        assert_eq!(decode_frames(&full.update_frames).text(), expected);
+        assert_eq!(full.state_vector, local.state_vector());
+
+        let since = encode_state_vector_param(&before_second);
+        let incremental = parse_body(&get_content_request(&fixture, Some(&since)));
+        assert_eq!(incremental.update_frames, vec![second.clone()]);
+        assert_eq!(
+            incremental.etag, full.etag,
+            "etag 描述服务端状态而非拉取方式"
+        );
+        let mut merged = decode_frames(&[first]);
+        merged
+            .apply_update(&incremental.update_frames[0])
+            .expect("增量帧应可应用");
+        assert_eq!(merged.text(), expected);
+    }
+
+    /// 坏帧与合法帧同批提交时整批 400，帧数组与 etag 一律零改动。
+    #[test]
+    fn bad_frame_rejects_whole_batch_without_store_changes() {
+        let fixture = content_fixture();
+        let mut local = CrdtDoc::new();
+        let (first, _) = push_frame(&mut local, "先写入的中文\r\n");
+        assert_eq!(
+            post_content_request(
+                &fixture,
+                vec![first.clone()],
+                None,
+                &fresh_key("valid-first")
+            )
+            .status,
+            200
+        );
+        let (valid, _) = push_frame(&mut local, "同批的合法帧\r\n");
+        let before = fixture
+            .store
+            .content_frames(&fixture.uuid)
+            .unwrap()
+            .unwrap();
+        let audit_count = fixture.store.list_audit(100).unwrap().len();
+        let rejected = post_content_request(
+            &fixture,
+            vec![valid, vec![0xff, 0xff, 0xff, 0xff]],
+            None,
+            &fresh_key("bad-batch"),
+        );
+        assert_eq!(rejected.status, 400, "{}", rejected.body);
+        assert_eq!(
+            rejected.body_json().unwrap()["error"]["code"],
+            "bad_request"
+        );
+        assert!(
+            rejected.body_json().unwrap()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("第 2 帧")
+        );
+        assert_eq!(
+            fixture
+                .store
+                .content_frames(&fixture.uuid)
+                .unwrap()
+                .unwrap(),
+            before,
+            "坏帧不得写入任何一帧，etag 也必须保持原值"
+        );
+        assert_eq!(
+            fixture.store.list_audit(100).unwrap().len(),
+            audit_count,
+            "失败批次不应写审计"
+        );
+    }
+
+    /// 客户端基准版本落后时返回 409，并提示先拉取、再显式确认覆盖。
+    #[test]
+    fn stale_base_state_vector_conflicts() {
+        let fixture = content_fixture();
+        let mut local = CrdtDoc::new();
+        let (first, before_first) = push_frame(&mut local, "第一版\r\n");
+        assert_eq!(
+            post_content_request(&fixture, vec![first], None, &fresh_key("stale-first")).status,
+            200
+        );
+        let (second, before_second) = push_frame(&mut local, "第二版\r\n");
+        assert_eq!(
+            post_content_request(
+                &fixture,
+                vec![second],
+                Some(before_second),
+                &fresh_key("stale-second")
+            )
+            .status,
+            200
+        );
+        let (third, _) = push_frame(&mut local, "第三版\r\n");
+        let before = fixture
+            .store
+            .content_frames(&fixture.uuid)
+            .unwrap()
+            .unwrap();
+        let conflicted = post_content_request(
+            &fixture,
+            vec![third],
+            Some(before_first),
+            &fresh_key("stale-conflict"),
+        );
+        assert_eq!(conflicted.status, 409, "{}", conflicted.body);
+        let message = conflicted.body_json().unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(message.contains("先拉取"), "文案应给出恢复步骤：{message}");
+        assert!(message.contains("确认"), "文案应要求显式确认：{message}");
+        assert_eq!(
+            fixture
+                .store
+                .content_frames(&fixture.uuid)
+                .unwrap()
+                .unwrap(),
+            before
+        );
+    }
+
+    /// 非法 since 参数统一 400，且不会触发存储读取之外的写操作。
+    #[test]
+    fn invalid_since_returns_bad_request() {
+        let fixture = content_fixture();
+        let invalid_base64 = get_content_request(&fixture, Some("@@@"));
+        assert_eq!(invalid_base64.status, 400);
+        assert!(
+            invalid_base64.body_json().unwrap()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("since")
+        );
+        // base64url 合法但 Yjs 状态向量解码失败时同样按参数错误返回。
+        let invalid_vector = encode_state_vector_param(&[0xff, 0xff]);
+        let invalid_yjs = get_content_request(&fixture, Some(&invalid_vector));
+        assert_eq!(invalid_yjs.status, 400, "{}", invalid_yjs.body);
+        assert_eq!(
+            fixture
+                .store
+                .content_frames(&fixture.uuid)
+                .unwrap()
+                .unwrap()
+                .0
+                .len(),
+            0
+        );
+    }
+
+    /// 存储层 etag CAS 不匹配必须 409 且帧不变；匹配时才能提交。
+    #[test]
+    fn etag_mismatch_conflicts_at_store() {
+        let fixture = content_fixture();
+        let mut local = CrdtDoc::new();
+        let (first, _) = push_frame(&mut local, "首帧\r\n");
+        let (second, _) = push_frame(&mut local, "次帧\r\n");
+        assert_eq!(
+            post_content_request(
+                &fixture,
+                vec![first.clone()],
+                None,
+                &fresh_key("etag-first")
+            )
+            .status,
+            200
+        );
+        let (frames, etag) = fixture
+            .store
+            .content_frames(&fixture.uuid)
+            .unwrap()
+            .unwrap();
+        let mismatch = fixture.store.append_content_frames(
+            &fixture.uuid,
+            std::slice::from_ref(&second),
+            Some("W/\"stale\""),
+            "W/\"next\"",
+        );
+        assert!(matches!(
+            mismatch,
+            Err(crate::error::CloudError::Conflict(_))
+        ));
+        assert_eq!(
+            fixture
+                .store
+                .content_frames(&fixture.uuid)
+                .unwrap()
+                .unwrap(),
+            (frames, etag.clone())
+        );
+        let matched = fixture.store.append_content_frames(
+            &fixture.uuid,
+            std::slice::from_ref(&second),
+            Some(&etag),
+            "W/\"committed\"",
+        );
+        assert!(matched.is_ok());
+        let (after, current_etag) = fixture
+            .store
+            .content_frames(&fixture.uuid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, vec![first, second]);
+        assert_eq!(current_etag, "W/\"committed\"");
+    }
+
+    /// 单帧超过冻结上限返回 413，空正文的 etag 不受影响。
+    #[test]
+    fn oversized_frame_returns_payload_too_large() {
+        let fixture = content_fixture();
+        let before = fixture
+            .store
+            .content_frames(&fixture.uuid)
+            .unwrap()
+            .unwrap();
+        let oversized = vec![vec![0x11; MAX_CONTENT_FRAME_BYTES + 1]];
+        let response =
+            post_content_request(&fixture, oversized, None, &fresh_key("oversized-frame"));
+        assert_eq!(response.status, 413, "{}", response.body);
+        assert_eq!(response.body_json().unwrap()["error"]["code"], "too_large");
+        assert_eq!(
+            fixture
+                .store
+                .content_frames(&fixture.uuid)
+                .unwrap()
+                .unwrap(),
+            before
+        );
+    }
+
+    /// 正文端点按空间角色强制授权；403 文案固定且不泄露文档 UUID 或内容。
+    #[test]
+    fn content_roles_are_enforced_and_opaque() {
+        let fixture = content_fixture();
+        let bob = register_and_login(&fixture.store, &fixture.config, "bob");
+        let path = format!("/api/v1/docs/{}/content", fixture.uuid);
+        let forbidden_read = call_read(&fixture.store, &fixture.config, &path, Some(&bob));
+        let forbidden_write = call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &path,
+            &fresh_key("bob-content"),
+            Some(&bob),
+            json!({"update_frames": [[1, 2, 3]]}),
+        );
+        assert_eq!(forbidden_read.status, 403);
+        assert_eq!(forbidden_write.status, 403);
+        assert_eq!(forbidden_read.body, forbidden_write.body);
+        let error = forbidden_read.body_json().unwrap();
+        assert_eq!(error["error"]["code"], "forbidden");
+        assert_eq!(error["error"]["message"], "权限不足");
+        assert!(!forbidden_read.body.contains(&fixture.uuid));
+        assert_eq!(
+            fixture
+                .store
+                .content_frames(&fixture.uuid)
+                .unwrap()
+                .unwrap()
+                .0
+                .len(),
+            0
+        );
+    }
+
+    /// 同幂等键回放首次响应，不会重复追加帧，也不会覆盖后续写入的结果。
+    #[test]
+    fn content_idempotent_replay_returns_first_response() {
+        let fixture = content_fixture();
+        let mut local = CrdtDoc::new();
+        let (first, _) = push_frame(&mut local, "第一次写入\r\n");
+        let key = fresh_key("content-replay");
+        let initial = post_content_request(&fixture, vec![first.clone()], None, &key);
+        assert_eq!(initial.status, 200);
+        let (second, before_second) = push_frame(&mut local, "第二次写入\r\n");
+        let later = post_content_request(
+            &fixture,
+            vec![second.clone()],
+            Some(before_second),
+            &fresh_key("content-later"),
+        );
+        assert_eq!(later.status, 200);
+        let replay = post_content_request(&fixture, vec![first], None, &key);
+        assert_eq!(replay, initial, "同键回放必须与首次响应逐字一致");
+        let (frames, etag) = fixture
+            .store
+            .content_frames(&fixture.uuid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(frames.len(), 2, "回放不得再次追加帧");
+        assert_eq!(etag, parse_body(&later).etag);
+    }
+
+    /// 三批写入后，since 只返回缺失的变更（yrs 会合并成一个 v1 更新帧）。
+    #[test]
+    fn three_batches_incremental_returns_only_missing_frames() {
+        let fixture = content_fixture();
+        let mut local = CrdtDoc::new();
+        let (first, _sv0) = push_frame(&mut local, "甲\r\n");
+        assert_eq!(
+            post_content_request(&fixture, vec![first.clone()], None, &fresh_key("batch-1")).status,
+            200
+        );
+        let (second, sv1) = push_frame(&mut local, "乙\r\n");
+        assert_eq!(
+            post_content_request(
+                &fixture,
+                vec![second.clone()],
+                Some(sv1.clone()),
+                &fresh_key("batch-2")
+            )
+            .status,
+            200
+        );
+        let (third, sv2) = push_frame(&mut local, "丙\r\n");
+        assert_eq!(
+            post_content_request(
+                &fixture,
+                vec![third.clone()],
+                Some(sv2.clone()),
+                &fresh_key("batch-3")
+            )
+            .status,
+            200
+        );
+
+        let from_first = parse_body(&get_content_request(
+            &fixture,
+            Some(&encode_state_vector_param(&sv1)),
+        ));
+        // yrs 的 encode_diff 把第二、三批的缺失变更合并为一个 v1 帧，
+        // 协议只要求「不返回客户端已有内容」，不要求保留原始分批边界。
+        assert_eq!(from_first.update_frames.len(), 1);
+        let from_second = parse_body(&get_content_request(
+            &fixture,
+            Some(&encode_state_vector_param(&sv2)),
+        ));
+        assert_eq!(from_second.update_frames.len(), 1);
+        assert_eq!(from_first.state_vector, local.state_vector());
+
+        let mut merged = decode_frames(std::slice::from_ref(&first));
+        for frame in &from_first.update_frames {
+            merged.apply_update(frame).expect("增量帧应可应用");
+        }
+        assert_eq!(merged.text(), local.text(), "CJK 与 CRLF 必须逐字一致");
+
+        let mut latest = decode_frames(&[first, second]);
+        latest
+            .apply_update(&from_second.update_frames[0])
+            .expect("最新增量帧应可应用");
+        assert_eq!(latest.text(), local.text());
     }
 }

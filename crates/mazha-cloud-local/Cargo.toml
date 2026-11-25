@@ -1,0 +1,17 @@
+[package]
+name = "mazha-cloud-local"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "AGPL-3.0-or-later"
+description = "码札云空间本地状态层：DocUuid 绑定、离线 outbox 与本地缓存映射（C2，纯 Rust）"
+
+[dependencies]
+mazha-cloud-api = { path = "../mazha-cloud-api" }
+mazha-crdt = { path = "../mazha-crdt" }
+serde = { version = "1", features = ["derive"] }
+bincode = "1.3"
+thiserror = "2"
+
+[lints]
+workspace = true

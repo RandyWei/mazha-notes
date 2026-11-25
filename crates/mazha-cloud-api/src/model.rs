@@ -275,6 +275,8 @@ pub struct Document {
 pub struct DocBody {
     /// 所属文档。
     pub doc_uuid: DocUuid,
+    /// 服务端当前 Yjs v1 状态向量；客户端据此计算下次增量。
+    pub state_vector: Vec<u8>,
     /// Yjs v1 全量/增量帧序列；由 `mazha-crdt` 解释，坏帧由服务端整批拒绝。
     pub update_frames: Vec<Vec<u8>>,
     /// 服务端合并后返回的实体标签，供下次增量拉取与幂等比对。
