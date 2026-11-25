@@ -8,6 +8,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::{DocUuid, FolderId, SpaceId, UserId};
 
+// D133 导入/导出模型集中定义在 import_export 模块；这里再导出，便于只引用模型层的调用方
+// 与既有实体（Document / Asset）在同一处取用，crate 根亦直接重导出同一批类型。
+pub use crate::import_export::{
+    ConflictPolicy, ExportFormat, ImportConflict, ImportEntry, ImportPlanResponse, ImportResult,
+    MANIFEST_VERSION, ManifestAsset, ManifestDocument, PlannedAsset, PlannedDocument,
+    SpaceManifest,
+};
+
 /// 云内容协议标识，`/api/v1/instance` 必须返回该值。
 pub const CONTENT_PROTOCOL: &str = "mazha-cloud/1";
 

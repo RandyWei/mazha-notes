@@ -1669,6 +1669,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mazha-cloud-import"
+version = "0.1.0"
+dependencies = [
+ "mazha-cloud-api",
+ "serde_json",
+ "sha2 0.10.9",
+ "zip",
+]
+
+[[package]]
 name = "mazha-cloud-local"
 version = "0.1.0"
 dependencies = [
@@ -1686,7 +1696,9 @@ dependencies = [
  "argon2",
  "bincode",
  "mazha-cloud-api",
+ "mazha-cloud-import",
  "mazha-crdt",
+ "mazha-export",
  "postgres",
  "rand_core 0.6.4",
  "serde",

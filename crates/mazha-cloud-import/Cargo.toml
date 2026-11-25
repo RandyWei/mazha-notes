@@ -1,0 +1,20 @@
+[package]
+name = "mazha-cloud-import"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "AGPL-3.0-or-later"
+description = "码札云空间导入 / 导出纯 Rust 逻辑：计划、重名策略、链接改写与确定性 zip（C3）"
+
+[dependencies]
+# 复用云 API 冻结的 ID、冲突策略与整库 manifest 模型，不在本 crate 另造类型。
+mazha-cloud-api = { path = "../mazha-cloud-api" }
+# 导入路径与内容哈希：文档稳定 ID、附件 SHA-256 去重键。
+sha2 = "0.10"
+# manifest.json 的确定性序列化。
+serde_json = "1"
+# ZIP 解压/打包；仅启用 deflate 后端，避免时间特性写入当前时间戳。
+zip = { version = "0.5.13", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

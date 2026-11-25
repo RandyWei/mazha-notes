@@ -184,6 +184,15 @@ N1 实时多人光标/选区协作；N2 组织/团队/审批流；N3 首版云�
 
 ---
 
+### 5.4 导入 / 导出 / 附件（D133，C3 冻结）
+
+- **导入两阶段**：`POST /api/v1/import` 的 `dry_run: bool` 为 `true` 时只返回 `ImportPlanResponse`，不写任何文档/附件；正式提交服务端**重新计算计划**（防 TOCTOU），按 `ConflictPolicy::{Rename, Skip, Overwrite}` 执行，默认 `Rename`，`Overwrite` 必须显式指定，绝不静默覆盖。计划列出每条路径的结果（创建/改名/跳过/覆盖）、`doc_uuid`、附件数量与哈希。
+- **输入**：`ImportRequest { space_id, dry_run, policy, entries: Vec<ImportEntry>, zip: Option<String> }`；`ImportEntry { path, content, doc_uuid }` 中 `content` 为 **standard base64**，`path` 为工作区相对路径（拒绝 `..`/绝对/控制字符，CJK 允许）。zip 为 standard base64 的 ZIP 字节，服务端解压后与 `entries` 合并，统一按路径字典序计划。正文保留 CJK/CRLF/front-matter/wiki-link 原文，以 `CrdtDoc::from_text` 生成首个 Yjs v1 帧写入既有 content 协议。
+- **附件**：`AssetStore` trait 默认 `FsAssets`（`data/assets/<hash[0..2]>/<hash>`，可选 S3），按 SHA-256 内容哈希去重并维护 `ref_count`；PG `assets(asset_hash, space_id, mime_type, size_bytes, ref_count)`（新增迁移 002，只增不删）。正文中的相对图片/链接改写为 `/assets/<hash>`，`http(s):`/`data:`/绝对/锚点不改；`GET /assets/{hash}` 只读；删除文档只减引用，仍被引用不删文件。
+- **导出**：单文档 `GET /api/v1/docs/{uuid}/export?format=md|html|pdf|docx|epub` 用当前 CRDT 合并文本与 `mazha-export` 生成；整库 `GET /api/v1/spaces/{id}/export` 返回确定性 ZIP：条目按路径字典序、固定 DOS 时间戳（1980-01-01）、固定压缩级别、无随机字段；包含 `manifest.json`（version/space_id/documents[path,doc_uuid,title,folder_path]/assets[hash,mime,size]）+ 目录结构 + 附件，可重新导入并保持 `doc_uuid`/路径一致（roundtrip）。
+- **身份边界**：`DocUuid` 在实例内全局唯一（正文按 UUID 直接寻址）。普通文件导入按 `(space_id, 归一化路径)` 派生稳定 ID，使预览与提交一致且跨库同名不冲突；改名动作生成独立 ID，否则服务端会命中原文档原地改写、等价于静默覆盖。备份 ZIP 回灌同一实例须显式 `overwrite`，跨空间复用同一 UUID 返回 409，绝不静默换身份。
+- **纯 crate**：`mazha-cloud-import` 负责计划、冲突策略、链接改写、manifest 与确定性 ZIP 构造/解析；无网络/GUI/async/线程，Local-only 不构造、不读写旧同步状态文件。
+
 ## 6. 分享契约（仅文档级、实时、只读）
 
 1. 目标类型只有 `doc_uuid`；`ShareLink` **不含 `space_id` 目标**；不做整库分享，不做固定 revision 分享（D124 / D129 / N7 / N10）。

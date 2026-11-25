@@ -4,10 +4,15 @@
 //! 序列化格式。具体实现（例如未来的 HTTP 适配器）负责把方法与请求结构映射到
 //! `/api/v1/*` 路径；Local-only 模式下桌面根本不应构造该 trait 的对象。
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CloudApiError;
 use crate::id::{DocUuid, FolderId, IdempotencyKey, SpaceId};
+use crate::import_export::{
+    ConflictPolicy, ExportFormat, ImportEntry, ImportPlanResponse, ImportResult,
+};
 use crate::model::{
     Credential, DocBody, Document, Folder, InstanceConfig, KnowledgeBase, LocalAccount, Revision,
     ShareLink, Visibility,
@@ -157,6 +162,50 @@ pub struct ContentUpdate {
     /// 以保持旧 JSON 兼容。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_state_vector: Option<Vec<u8>>,
+}
+
+/// 导入请求（`POST /api/v1/import`，D133 冻结）。
+///
+/// `entries` 与 `zip` 可以并存：服务端解压 ZIP 后与逐条条目合并，统一按路径
+/// 字典序生成计划。`dry_run` 为 `true` 时只返回计划且零写入；正式提交由
+/// [`CloudClient::import_documents`] 完成，服务端会重算计划以防 TOCTOU。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportRequest {
+    /// 导入目标知识库。
+    pub space_id: SpaceId,
+    /// 是否只做预览：为 `true` 时服务端不得写入任何文档或附件。
+    pub dry_run: bool,
+    /// 冲突策略；缺省为最安全的 `rename`，覆盖必须显式指定。
+    #[serde(default)]
+    pub policy: ConflictPolicy,
+    /// 逐条导入的文档条目；旧请求缺省为空列表。
+    #[serde(default)]
+    pub entries: Vec<ImportEntry>,
+    /// 整库 ZIP 字节的 standard base64 编码；旧请求可省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip: Option<String>,
+}
+
+/// 把导入正文或 ZIP 字节编码为 **standard base64** 字符串。
+///
+/// 与内容协议的 `encode_state_vector_param`（base64url 无填充）不同，这里保留
+/// `+` / `/` 与 `=` 填充，以匹配导入 wire 冻结格式；空切片编码为空串。
+#[must_use]
+pub fn encode_import_bytes(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
+/// 解码导入正文或 ZIP 的 **standard base64** 字符串。
+///
+/// 空串解码为空字节序列；不使用 URL 安全字母表，因此 `-` / `_` 会被拒绝。
+///
+/// # Errors
+/// 输入不是合法的 standard base64 时返回 [`CloudApiError::BadRequest`]（400），
+/// 文案点明 `import content/zip`，便于 HTTP 层定位是导入字段而非内容帧出错。
+pub fn decode_import_bytes(raw: &str) -> Result<Vec<u8>, CloudApiError> {
+    STANDARD.decode(raw).map_err(|_| {
+        CloudApiError::BadRequest("import content/zip 不是合法的 standard base64 字符串".to_owned())
+    })
 }
 
 /// 创建文档分享请求（`POST /api/v1/docs/{uuid}/shares`）。
@@ -448,11 +497,65 @@ pub trait CloudClient {
         token_hash: &str,
         key: &IdempotencyKey,
     ) -> Result<(), CloudApiError>;
+
+    /// 预览导入计划（`POST /api/v1/import`，`dry_run: true`）。
+    ///
+    /// 调用方应把 `req.dry_run` 置为 `true`：服务端只计算计划，对文档、附件与
+    /// 引用计数**零写入**。返回的冲突列表包含每条路径的最终动作；正式提交必须
+    /// 另调 [`CloudClient::import_documents`]，不得复用预览结果，服务端会在提交时
+    /// 重新计算计划（防 TOCTOU）。
+    ///
+    /// # Errors
+    /// 非法路径或非法 `import content/zip` base64 返回 `BadRequest`（400），
+    /// 解压后字节数或附件超限返回 `PayloadTooLarge`（413），与服务端当前状态
+    /// 不兼容返回 `Conflict`（409）。
+    fn plan_import(&self, req: &ImportRequest) -> Result<ImportPlanResponse, CloudApiError>;
+
+    /// 正式提交导入（`POST /api/v1/import`，`dry_run: false`）。
+    ///
+    /// 写操作必须用 `key` 保证重试安全。服务端忽略客户端缓存的计划，按提交瞬间的
+    /// 服务端状态重算；冲突严格按 `req.policy` 处理，默认 `rename`，`overwrite`
+    /// 必须显式指定，绝不静默覆盖。返回值中的 `plan` 是重算后的权威计划。
+    ///
+    /// # Errors
+    /// 非法输入返回 `BadRequest`（400），同一幂等键复用不同请求体或状态基线
+    /// 冲突返回 `Conflict`（409），正文/附件或 ZIP 超限返回 `PayloadTooLarge`（413）。
+    fn import_documents(
+        &self,
+        req: &ImportRequest,
+        key: &IdempotencyKey,
+    ) -> Result<ImportResult, CloudApiError>;
+
+    /// 导出单文档为指定格式（`GET /api/v1/docs/{uuid}/export?format=`）。
+    ///
+    /// 服务端从当前 CRDT 合并文本导出，不修改文档；字节直接作为下载响应体，
+    /// `Content-Type` 由 [`ExportFormat::content_type`] 给出。
+    ///
+    /// # Errors
+    /// 文档不存在或无权限返回 `NotFound`（404）/ `Forbidden`（403），渲染结果
+    /// 超限返回 `PayloadTooLarge`（413）。
+    fn export_document(
+        &self,
+        doc_uuid: &DocUuid,
+        format: ExportFormat,
+    ) -> Result<Vec<u8>, CloudApiError>;
+
+    /// 导出整库为确定性 ZIP（`GET /api/v1/spaces/{id}/export`）。
+    ///
+    /// 返回字节含 `manifest.json`、目录结构与去重附件；条目按路径字典序、固定
+    /// DOS 时间戳与固定压缩级别，可再次导入并保持 `doc_uuid`/路径不变。
+    ///
+    /// # Errors
+    /// 知识库不存在或无权限返回 `NotFound`（404）/ `Forbidden`（403），导出
+    /// 结果超限返回 `PayloadTooLarge`（413）。
+    fn export_space(&self, space_id: &SpaceId) -> Result<Vec<u8>, CloudApiError>;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::CloudClient;
+    use super::{CloudClient, ImportRequest, decode_import_bytes, encode_import_bytes};
+    use crate::error::CloudApiError;
+    use crate::id::SpaceId;
 
     // 编译期断言：trait 不含泛型方法，可作为dyn对象由传输层实现。
     fn assert_object_safe<T: CloudClient + ?Sized>() {}
@@ -460,5 +563,69 @@ mod tests {
     #[test]
     fn client_trait_is_object_safe() {
         assert_object_safe::<dyn CloudClient>();
+    }
+
+    #[test]
+    fn import_bytes_base64_roundtrip_covers_cjk_binary_and_empty() {
+        assert_eq!(encode_import_bytes(&[]), "");
+        assert_eq!(decode_import_bytes("").unwrap(), Vec::<u8>::new());
+
+        let mut text = "# 中文标题\r\n正文：甲\n".as_bytes().to_vec();
+        text.extend_from_slice(&[0x00, 0xff, 0x80, 0x0a]);
+        let encoded = encode_import_bytes(&text);
+        assert_eq!(decode_import_bytes(&encoded).unwrap(), text);
+
+        // standard 字母表应出现 + / 与填充 =；这把它与内容协议的 base64url 区分开。
+        let alphabet = encode_import_bytes(&[0xfb, 0xff]);
+        assert!(alphabet.contains('+') && alphabet.contains('/') && alphabet.contains('='));
+        assert_eq!(decode_import_bytes(&alphabet).unwrap(), vec![0xfb, 0xff]);
+    }
+
+    #[test]
+    fn decode_import_bytes_rejects_invalid_base64_as_bad_request() {
+        for raw in ["@@@", "AA=", "a b", "====", "a-b_", "中文"] {
+            let err = decode_import_bytes(raw).unwrap_err();
+            assert!(
+                matches!(err, CloudApiError::BadRequest(_)),
+                "非法 base64 必须为 BadRequest：{err}"
+            );
+            assert_eq!(err.status_code(), 400, "非法 base64 必须映射 400：{err}");
+            assert!(
+                err.to_string().contains("import content/zip"),
+                "错误文案须定位导入字段：{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn import_request_json_keeps_old_clients_compatible() {
+        // 旧客户端只带 space_id / dry_run：策略默认 rename，列表与 zip 为空。
+        let old: ImportRequest =
+            serde_json::from_str(r#"{"space_id":"知识库-甲","dry_run":true}"#).unwrap();
+        assert_eq!(old.space_id, SpaceId::new("知识库-甲").unwrap());
+        assert!(old.dry_run);
+        assert_eq!(old.policy, crate::ConflictPolicy::Rename);
+        assert!(old.entries.is_empty());
+        assert!(old.zip.is_none());
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("\"zip\""), "None 的 zip 不应写入 JSON");
+
+        let new = ImportRequest {
+            space_id: SpaceId::new("知识库-甲").unwrap(),
+            dry_run: false,
+            policy: crate::ConflictPolicy::Overwrite,
+            entries: vec![crate::ImportEntry {
+                path: "目录/一.md".to_owned(),
+                content: encode_import_bytes("中文 🀄".as_bytes()),
+                doc_uuid: Some(crate::DocUuid::new("uuid-一").unwrap()),
+            }],
+            zip: Some(encode_import_bytes(&[0x50, 0x4b, 0x03, 0x04, 0xff])),
+        };
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains("\"policy\":\"overwrite\""));
+        assert!(json.contains("\"entries\""));
+        assert!(json.contains("\"zip\""));
+        let decoded: ImportRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, new);
     }
 }

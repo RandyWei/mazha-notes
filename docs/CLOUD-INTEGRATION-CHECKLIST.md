@@ -273,38 +273,40 @@ bash scripts/verify-local-only.sh
 
 ### C5 单文件 / 文件夹 / zip 导入：dry-run、重名、附件改写
 
-> 阶段：**后续阶段待验（C3 导入导出 + C6 UI）**
+> 阶段：**C3 层可执行（桌面/CLI UI 留后续阶段）**
 
 **怎么制造**
 
-1. 准备含 CJK/CRLF/front-matter/wiki-link 与相对路径图片的本地目录与 zip；`POST /api/v1/import` 先 dry-run，再正式导入。
-2. 故意制造重名文件，检查重名策略；导入后打开正文图片与附件地址。
+1. 用 `mazha-cloud-import` 把含 CJK/CRLF/front-matter/wiki-link 与相对图片的多级目录编成 `ImportEntry[]`（或 base64 ZIP），`POST /api/v1/import` 先带 `dry_run=true`，再以同一 payload 正式提交。
+2. 故意制造重名路径：分别用 `rename`/`skip`/`overwrite` 策略提交；导入后 `GET /assets/{hash}` 取附件，`GET .../content` 读正文。
 
 **期望现象**
 
-- dry-run 列出将创建的文档、重名策略与附件数量；正式导入保留 CJK/CRLF/front-matter/wiki-link；附件上传并改写地址，无裂图。
-- 与 `mzctl import-local` 语义一致（见 C12），未读取旧 `*.ws`。
+- dry-run 返回逐条计划（创建/改名/跳过/覆盖 + `doc_uuid` + 附件哈希/数量）且服务端零写入（再次列举文档数量不变）。
+- 正式提交保留 CJK/CRLF/front-matter/wiki-link 原文；默认 `rename` 绝不静默覆盖，`skip`/`overwrite` 严格按显式策略；正文相对图片改写为 `/assets/<hash>`，`http(s):`/`data:`/锚点不变，附件可取回。
+- 未读取旧 `*.ws`/`.mazha/sync-state.bin`；与 C12 的 `mzctl import-local` 计划语义一致（CLI 本体留后续阶段）。
 
 **失败判定**
 
-- 跳过 dry-run 直接写入、重名静默覆盖、中文/换行损坏、裂图、读到旧 `*.ws` → C5 失败。
+- dry-run 有写入、跳过 dry-run 直接写入、默认静默覆盖、中文/换行损坏、附件裂图、读到旧 `*.ws` → C5 失败。
 
 ### C6 单文档四格式导出 + 整库 zip → 再导入 roundtrip
 
-> 阶段：**后续阶段待验（C3）**
+> 阶段：**C3 层可执行（Web/桌面下载入口留后续阶段）**
 
 **怎么制造**
 
-1. 对同一文档导出 `md`/`html`/`pdf`/`docx`/`epub`。
-2. `GET /api/v1/spaces/{id}/export` 取整库 zip（目录结构 + 附件 + `manifest.json`），再导入到一个空库。
+1. 对同一文档依次 `GET /api/v1/docs/{uuid}/export?format=md|html|pdf|docx|epub`，检查 Content-Type 与非空字节。
+2. `GET /api/v1/spaces/{id}/export` 取整库 ZIP，用 `mazha-cloud-import::parse_space_zip` 解析 manifest/目录/附件；对同一库重复导出并逐字节比对；把 ZIP 作为 `zip` 字段导入到一个空库。
 
 **期望现象**
 
-- 五种格式均成功；整库 zip 可重新导入，目录层级、`doc_uuid`、附件与 `manifest.json` 一致，roundtrip 可复现（确定性 zip，D27/L）。
+- 五种格式均成功，Markdown 导出文本与当前 CRDT 正文逐字节一致。
+- 整库 ZIP 条目按路径字典序、时间戳固定、压缩级别固定，重复导出字节一致；含 `manifest.json`、目录结构与附件；重新导入后 `doc_uuid`、路径层级、附件哈希一致（roundtrip）。
 
 **失败判定**
 
-- 任一格式失败、zip 缺 manifest/附件、再导入后 `doc_uuid` 或路径不一致、时间戳随机导致不可复现 → C6 失败。
+- 任一格式失败、ZIP 缺 manifest/附件、重复导出字节不同、再导入后 `doc_uuid` 或路径不一致 → C6 失败。
 
 ### C7 文档级实时分享（重点）
 
