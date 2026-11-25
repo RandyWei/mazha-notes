@@ -33,7 +33,7 @@
 use base64::Engine as _;
 use rfd::AsyncFileDialog;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::ops::Range;
 use std::panic::Location;
@@ -41,7 +41,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
-    mpsc,
 };
 use std::time::Duration;
 
@@ -53,8 +52,8 @@ use gpui_kit::*;
 use mazha_core::{
     Align, BlockStyle, BlockTarget, BlockWidgetKind, ColoredRun, DefaultIntentMapper, DisplayPos,
     DocPos, Document, Edit, Highlighter, InlineMark, Intent, IntentMapper, OffsetMap,
-    ProjectedLine, Projection, RemotePatch, RunStyle, Selection, TableLine, TableOp,
-    TextRun as DocTextRun, WidgetKind, Workspace, cell_index_at, cell_step,
+    ProjectedLine, Projection, RunStyle, Selection, TableLine, TableOp, TextRun as DocTextRun,
+    WidgetKind, Workspace, cell_index_at, cell_step,
     commands::{set_block, toggle_inline},
     edit_table, find_all, replace_all_edit, table_cells,
 };
@@ -66,27 +65,11 @@ use mazha_md::{FootnoteIndex, MediaElement, MediaKind, SpanKind, SpanRole, parse
 use mazha_store::{
     DocPath, Entry, EntryKind, FileSystemProvider, StorageProvider, WatchEvent, WatchHandle,
 };
-use mazha_sync_local::LocalSyncStatus;
 mod media;
 mod oblique;
 mod settings;
-mod sync;
-// D109：假后端/纯函数与跨平台分支主要由单测或非 macOS 构建使用，保留以便契约核对。
-#[allow(dead_code)]
-mod token_store;
 
 use settings::{FONT_STEP, Settings, ThemePreference, clamp_font_size, clamp_mono_font_size};
-// D102：同步线程层与纯函数层；UI 只发命令/收状态，不直接调用 LocalSyncEngine。
-use sync::{
-    SYNC_TOKEN_ENV, SyncBanner, SyncBannerAction, SyncBannerKind, SyncChoice, SyncHandle,
-    SyncPhase, SyncReply, SyncSetupError, SyncWritebacks, destructive_choice_confirmation_text,
-    doc_id_for_path, forwardable_watch_event, initial_sync_phase, open_provider,
-    resolve_config_with_diagnostic, spawn_sync, sync_banner, sync_choice_label,
-    sync_status_is_alert, sync_status_text,
-};
-use token_store::{
-    TokenStore, TokenStoreError, platform_store, resolve_token, token_error_message, validate_token,
-};
 
 /// 未指定文件时的内置示例文档（覆盖主要语法，便于肉眼验收投影渲染）。
 const SAMPLE: &str = "\
@@ -968,19 +951,6 @@ fn watch_path_inside_root(root: &Path, path: &Path) -> bool {
         .is_ok_and(|rel| !rel.as_os_str().is_empty())
 }
 
-/// S5b：把同步 `DocId` 解析为工作区根内的绝对路径，供解决结果写盘。
-///
-/// `DocPath::new` 挡住绝对路径、`..`、空段与反斜杠；根目录先 canonicalize，
-/// 再检查目标（含符号链接解析后的真实路径）仍在根内，避免冲突 DocId 越界写文件。
-/// 目标文件尚不存在时 `canonicalize` 回退为原路径，词法校验仍有效。
-fn sync_write_path_for(root: &Path, doc_id: &str) -> Option<PathBuf> {
-    let root = canonicalize_watch_path(root);
-    let rel = DocPath::new(doc_id.to_owned()).ok()?;
-    let candidate = root.join(rel.as_str());
-    let verified = canonicalize_watch_path(&candidate);
-    watch_path_inside_root(&root, &verified).then_some(candidate)
-}
-
 /// 标签下标的展示目标：活动标签走 `self.*`，其余走 `tabs[i]`。
 fn watch_target(index: usize, active: usize) -> WatchTarget {
     if index == active {
@@ -1137,32 +1107,6 @@ fn classify_watch_event(
                 WatchAction::Batch(vec![removed, created])
             }
         }
-    }
-}
-
-/// D110：一条 watch 分类结果是否命中本轮同步写回（纯函数，便于单测）。
-///
-/// 只有 `Reload` 且磁盘文本字节与登记字节**完全一致**才返回 `true`：字节校验防止旧登记
-/// 条目把真正的外部修改误判为引擎写盘，从而绕过 D92 的冲突横幅语义。
-fn is_remote_writeback_reload(action: &WatchAction, writeback: Option<&[u8]>) -> bool {
-    match action {
-        WatchAction::Reload { text, .. } => writeback == Some(text.as_bytes()),
-        _ => false,
-    }
-}
-
-/// D110：远端补丁应用后重映射光标与选区（纯函数，便于单测）。
-///
-/// 与 `RemotePatch::remap_offset` 共用同一套规则（区间内钳到新插入文本末端），再按
-/// **应用后**的文档长度兜底钳制；调用方必须在 patch 应用后取 `doc.len()` 传入。
-/// IME 组合区间无法可靠跨远端替换保留（组合文本属于旧文本坐标系），因此直接清空。
-fn remap_cursors_for_remote_patch(cursors: &mut [Cursor], patch: &RemotePatch, new_len: usize) {
-    for cursor in cursors {
-        cursor.caret = patch.remap_offset(cursor.caret).min(new_len);
-        cursor.anchor = cursor
-            .anchor
-            .map(|anchor| patch.remap_offset(anchor).min(new_len));
-        cursor.marked = None;
     }
 }
 
@@ -2648,10 +2592,6 @@ enum PaletteAction {
     ToggleTypewriterMode,
     ToggleSourceMode,
     MoveCurrentFile,
-    /// D102：立即同步（只发 `SyncNow`，不自动丢弃 outbox/本地文件）。
-    SyncNow,
-    /// D109：从剪贴板读取 token 并存入平台密钥链（覆盖需二次确认）。
-    SetSyncToken,
     SetTheme(ThemePreference),
     CycleUiFont,
     CycleMonoFont,
@@ -2793,107 +2733,18 @@ fn export_status_should_clear(status: Option<&ExportStatus>, seq: u64) -> bool {
     status.is_some_and(|status| status.seq == seq)
 }
 
-/// 默认状态栏快捷键提示（无导出/无同步时用）。
+/// 默认状态栏快捷键提示（无导出时用）。
 const DEFAULT_STATUS_HINT: &str =
     "Cmd+O 打开 · Cmd+S 保存 · Cmd+F 查找替换 · Cmd+Shift+F 全工作区搜索";
 
-/// 纯函数：D83 导出状态与 D102 同步状态共用状态栏右侧提示位。
-///
-/// 取舍：不做两行或抢占式显示，而是按固定顺序用 ` · ` 拼接——两者互不覆盖且
-/// 信息密度可控；任一方是失败/需确认/冲突时返回 `alert = true`，用强调色显示。
-fn status_bar_hint(
-    export: Option<&ExportStatus>,
-    sync_phase: &SyncPhase,
-    sync_status: Option<&LocalSyncStatus>,
-) -> (String, bool) {
-    let mut parts = Vec::new();
-    let mut alert = false;
-    if let Some(status) = export {
-        parts.push(status.text.clone());
-        alert |= status.kind == ExportStatusKind::Failure;
-    } else {
-        parts.push(DEFAULT_STATUS_HINT.to_owned());
-    }
-    parts.push(sync_status_text(sync_phase, sync_status));
-    alert |= sync_status_is_alert(sync_phase, sync_status);
-    (parts.join(" · "), alert)
-}
-
-/// D108/D109：在原状态提示后追加订阅状态与 token 诊断（不改既有测试签名）。
-fn status_bar_hint_with_diagnostics(
-    export: Option<&ExportStatus>,
-    sync_phase: &SyncPhase,
-    sync_status: Option<&LocalSyncStatus>,
-    token_diagnostic: Option<&str>,
-    subscription_status: Option<&str>,
-) -> (String, bool) {
-    let (mut text, alert) = status_bar_hint(export, sync_phase, sync_status);
-    if let Some(diagnostic) = token_diagnostic {
-        text.push_str(&format!(" · {diagnostic}"));
-    }
-    if let Some(status) = subscription_status {
-        text.push_str(&format!(" · {status}"));
-    }
-    (text, alert)
-}
-
-/// 触发待确认态清除的事件来源（纯函数输入，不依赖 GPUI 上下文）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SyncPendingClearCause<'a> {
-    /// 同步线程回传新一轮状态：只比较横幅材料是否变化。
-    Status {
-        /// 上一次状态快照；引擎重建后为 `None`。
-        previous: Option<&'a LocalSyncStatus>,
-        /// 本轮状态快照。
-        current: &'a LocalSyncStatus,
-        /// 当前文档 ID，用于定位横幅目标。
-        current_doc_id: Option<&'a str>,
-    },
-    /// 用户点“取消”或解决命令已发出：无条件清除，不受状态刷新影响。
-    Explicit,
-}
-
-/// 纯函数：判断某事件是否应让 D104 的待确认选择失效。
-///
-/// 周期同步每隔几十秒回传一次 `Status`，多数只推进 `dirty_docs` / `last_cursor`，
-/// 横幅的种类、文案与目标文档都没变。若一律清掉 pending，用户读完确认文案后再点
-/// “确认执行”会退化成第一次点击，二次确认永远完不成（P0-1）。
-/// 因此这里只以 [`sync_banner`] 生成的横幅快照作为“材料”：种类、标题、明细与目标
-/// 文档任一变化才清除；脏文档与游标不参与判定。破坏性选择仍需两次点击，本函数
-/// 绝不代替用户发命令，也不自动执行任何解决动作。
-fn should_clear_sync_pending(
-    cause: SyncPendingClearCause<'_>,
-    pending_kind: Option<SyncBannerKind>,
-    pending_doc_id: Option<&str>,
-) -> bool {
-    // 显式取消/命令已发出与原逻辑一致：即使 pending 不存在也照常清一次（无副作用）。
-    if matches!(cause, SyncPendingClearCause::Explicit) {
-        return true;
-    }
-    let Some(kind) = pending_kind else {
-        // 没有待确认态时无需判定，避免无意义的界面刷新。
-        return false;
-    };
-    let SyncPendingClearCause::Status {
-        previous,
-        current,
-        current_doc_id,
-    } = cause
-    else {
-        unreachable!("显式取消分支已在上面返回");
-    };
-    // 上一次状态缺失说明引擎刚重建（restart_sync 已清空 sync_status），旧选择不可复用。
-    let Some(previous) = previous else {
-        return true;
-    };
-    // 横幅快照包含种类、冲突文档集合与当前文档标记；相同材料才算同一轮状态。
-    if sync_banner(previous, current_doc_id) != sync_banner(current, current_doc_id) {
-        return true;
-    }
-    match sync_banner(current, current_doc_id) {
-        // 横幅消失、种类切换或目标文档变化，都让已记录的“确认执行”失去指向。
-        Some(banner) => banner.kind != kind || banner.target_doc_id.as_deref() != pending_doc_id,
-        None => true,
+/// 纯函数：D83 导出状态提示，导出失败时用强调色显示。
+fn status_bar_hint(export: Option<&ExportStatus>) -> (String, bool) {
+    match export {
+        Some(status) => (
+            status.text.clone(),
+            status.kind == ExportStatusKind::Failure,
+        ),
+        None => (DEFAULT_STATUS_HINT.to_owned(), false),
     }
 }
 
@@ -3173,7 +3024,6 @@ fn app_menus(settings: &Settings) -> Vec<Menu> {
             menu_item("关闭全部标签页", Palette(CloseAllTabs)),
             MenuItem::separator(),
             menu_item("移动当前文件…", Palette(MoveCurrentFile)),
-            menu_item("立即同步", Palette(SyncNow)),
         ]),
         Menu::new("编辑").items([
             menu_item("撤销", MenuCommand::Undo),
@@ -3450,32 +3300,6 @@ struct DocView {
     export_status_seq: u64,
     /// 导出完成后的自动清理定时任务（替换即取消上一个）。
     _export_status_task: Task<()>,
-    /// D102：专用同步线程句柄；drop 即 `Shutdown` 并在独立线程 join。
-    sync_handle: Option<SyncHandle>,
-    /// 同步线程回传状态的收端（与轮询任务共享）。
-    sync_rx: Option<Arc<Mutex<mpsc::Receiver<SyncReply>>>>,
-    /// 旧轮询任务的停止标志：工作区根变化时让旧任务退出，避免旧状态串到新引擎。
-    sync_poll_stop: Option<Arc<AtomicBool>>,
-    /// 同步状态轮询任务（替换即取消上一个）。
-    sync_reply_task: Task<()>,
-    /// 同步阶段（未配置/空闲/同步中/成功/失败）。
-    sync_phase: SyncPhase,
-    /// 最近一次引擎状态快照（脏文档/需确认/冲突/游标）。
-    sync_status: Option<LocalSyncStatus>,
-    /// 当前同步线程绑定的工作区根（canonicalize 后）。
-    sync_root: Option<PathBuf>,
-    /// D110：与同步线程共享的本轮远端写回字节登记表（按 DocId 索引）。
-    sync_writebacks: Option<SyncWritebacks>,
-    /// D109：token 来源的非阻断诊断（平台密钥链不可用/env 回退等）。
-    sync_token_diagnostic: Option<String>,
-    /// D108：订阅连接状态提示（失败时明确告知已回退周期同步）。
-    sync_subscription_status: Option<String>,
-    /// S5b：待二次确认的选择（第一次点击只记录，第二次才发命令）。
-    sync_pending_choice: Option<SyncChoice>,
-    /// S5b：待确认选择的目标文档（跨标签冲突时用于定位正文）。
-    sync_pending_doc_id: Option<String>,
-    /// S5b：待确认选择所属的横幅种类（区分冲突/快照语义）。
-    sync_pending_kind: Option<SyncBannerKind>,
 }
 
 impl DocView {
@@ -3509,16 +3333,6 @@ impl DocView {
         };
         let mut settings = settings;
         settings.normalize();
-        // D117：启动即校验 URL/ID/token，未绑定工作区时也不再用 URL 缺失当占位。
-        // token 仍走 D109 的密钥链优先链；引擎本身只在工作区确定后由 restart_sync 启动。
-        let sync_phase = match resolve_token(platform_store().as_ref()) {
-            Ok(resolution) => {
-                initial_sync_phase(&settings, Some(&resolution.token), resolution.diagnostic)
-            }
-            Err(error) => SyncPhase::NotConfigured {
-                reason: token_error_message(&error),
-            },
-        };
         let theme = cx.theme();
         let palette = Palette::from_theme(theme);
         // 先复制字体信息，结束 `theme` 对 `cx` 的不可变借用，后面注册焦点订阅需可变借用。
@@ -3636,19 +3450,6 @@ impl DocView {
             export_status: None,
             export_status_seq: 0,
             _export_status_task: Task::ready(()),
-            sync_handle: None,
-            sync_rx: None,
-            sync_poll_stop: None,
-            sync_reply_task: Task::ready(()),
-            sync_phase,
-            sync_status: None,
-            sync_root: None,
-            sync_writebacks: None,
-            sync_token_diagnostic: None,
-            sync_subscription_status: None,
-            sync_pending_choice: None,
-            sync_pending_doc_id: None,
-            sync_pending_kind: None,
         }
     }
 
@@ -5725,8 +5526,6 @@ impl DocView {
                 ToggleSourceMode,
             ),
             mk("移动当前文件…", "", MoveCurrentFile),
-            mk("立即同步", "", SyncNow),
-            mk("设置同步令牌（从剪贴板）", "", SetSyncToken),
             mk(
                 "主题：跟随系统",
                 theme_hint(ThemePreference::System),
@@ -5837,8 +5636,6 @@ impl DocView {
             ToggleTypewriterMode => self.toggle_typewriter_mode(cx),
             ToggleSourceMode => self.toggle_source_mode(cx),
             MoveCurrentFile => self.move_current_file_dialog(window, cx),
-            SyncNow => self.request_sync_now(cx),
-            SetSyncToken => self.set_sync_token_from_clipboard(cx),
             SetTheme(preference) => self.set_theme_preference(preference, window, cx),
             CycleUiFont => self.cycle_ui_font(cx),
             CycleMonoFont => self.cycle_mono_font(cx),
@@ -6158,7 +5955,7 @@ impl DocView {
                     self.workspace_root = Some(parent.to_path_buf());
                 }
                 // 根可能变化：旧的监听必须释放，新根只 watch 一次（D92）。
-                self.sync_workspace_watch(cx);
+                self.setup_workspace_watch(cx);
             }
             cx.notify();
             return;
@@ -6546,14 +6343,12 @@ impl DocView {
     /// 无工作区或监听不可用（不支持/后端报错）时静默降级为现状，不弹错误打扰用户。
     /// 事件由后台线程收取，再经 `cx.spawn` + `WeakView::update` 派发到 GPUI 主线程，
     /// 因此所有 UI 状态只在主线程闭包里改。
-    fn sync_workspace_watch(&mut self, cx: &mut Context<Self>) {
+    fn setup_workspace_watch(&mut self, cx: &mut Context<Self>) {
         let root = self.workspace_root.as_deref().map(canonicalize_watch_path);
         // 同一根不重复 watch；D91 已做 150ms 折叠，桌面不二次防抖。
         if root == self.watch_root {
             return;
         }
-        // D102：根变化时先重建同步引擎（停旧线程），与 D92 watcher 生命周期保持一致。
-        self.restart_sync(root.as_deref(), cx);
         // 先停旧根：标志让后台线程从轮询中退出，再 drop 共享句柄（D91 drop 即停）。
         if let Some(stop) = self.watch_stop.take() {
             stop.store(true, Ordering::SeqCst);
@@ -6610,8 +6405,7 @@ impl DocView {
                     let Ok(rx) = rx.lock() else { break };
                     std::iter::from_fn(|| rx.try_recv().ok()).take(16).collect()
                 };
-                // D102：同一批事件既走 D92 的 reload/横幅判定，也转发给同步线程只标脏；
-                // 两个消费者互不干扰，不另开 watcher。
+                // 每批事件只走 D92 的 reload/横幅判定，不另开 watcher。
                 if this
                     .update(cx, |view, cx| view.apply_watch_batch(batch, cx))
                     .is_err()
@@ -6626,419 +6420,11 @@ impl DocView {
         .detach();
     }
 
-    /// D102：工作区根变化时重建同步线程；无配置/无 token 时只显示“未配置”，不启线程。
-    ///
-    /// 引擎与 `HttpTransport` 都在同步线程里创建，主线程只做配置解析与状态展示。
-    fn restart_sync(&mut self, root: Option<&Path>, cx: &mut Context<Self>) {
-        // 旧轮询任务先置停止标志，旧线程随 `sync_handle = None` 收到 Shutdown。
-        if let Some(stop) = self.sync_poll_stop.take() {
-            stop.store(true, Ordering::SeqCst);
-        }
-        self.sync_reply_task = Task::ready(());
-        self.sync_handle = None;
-        self.sync_rx = None;
-        self.sync_root = None;
-        self.sync_writebacks = None;
-        self.sync_status = None;
-        self.sync_token_diagnostic = None;
-        self.sync_subscription_status = None;
-        // 引擎已重建，旧横幅的待确认选择不再有效。
-        self.clear_sync_pending();
-        let Some(root) = root else {
-            self.sync_phase = SyncPhase::NotConfigured {
-                reason: SyncSetupError::NoWorkspace.message(),
-            };
-            cx.notify();
-            return;
-        };
-        let provider = match open_provider(root) {
-            Ok(provider) => provider,
-            Err(reason) => {
-                self.sync_phase = SyncPhase::NotConfigured {
-                    reason: SyncSetupError::Provider(reason).message(),
-                };
-                cx.notify();
-                return;
-            }
-        };
-        // D109：密钥链优先、env 回退；两者都无时沿用 MissingToken 文案。
-        let store = platform_store();
-        let token = match resolve_token(store.as_ref()) {
-            Ok(resolution) => resolution,
-            Err(TokenStoreError::MissingToken) => {
-                self.sync_phase = SyncPhase::NotConfigured {
-                    reason: SyncSetupError::MissingToken.message(),
-                };
-                cx.notify();
-                return;
-            }
-            Err(error) => {
-                self.sync_phase = SyncPhase::NotConfigured {
-                    reason: token_error_message(&error),
-                };
-                cx.notify();
-                return;
-            }
-        };
-        let config = match resolve_config_with_diagnostic(
-            &self.settings,
-            root,
-            Some(&token.token),
-            token.diagnostic.clone(),
-        ) {
-            Ok(config) => config,
-            Err(error) => {
-                self.sync_phase = SyncPhase::NotConfigured {
-                    reason: error.message(),
-                };
-                cx.notify();
-                return;
-            }
-        };
-        self.sync_token_diagnostic = config.token_diagnostic.clone();
-        // hostname 回退的设备 ID 写回 settings.json，重启后身份保持稳定（D102）。
-        if let Some(device_id) = config.generated_device_id.clone() {
-            self.settings.sync_device_id = Some(device_id);
-            // 写盘失败不阻断同步：本轮仍用内存中的 ID，下轮启动会再次尝试持久化。
-            let _ = self.settings.save();
-        }
-        let (reply_tx, reply_rx) = mpsc::channel::<SyncReply>();
-        // D110：共享写回登记表随同步线程重建；一份进线程写盘后登记，一份留主线程查表消费。
-        // 旧的登记表随 `sync_writebacks = None` 释放，避免旧根/旧引擎的残留条目误伤。
-        let writebacks: SyncWritebacks = Arc::new(Mutex::new(BTreeMap::new()));
-        let handle = spawn_sync(config, provider, reply_tx, Arc::clone(&writebacks));
-        self.sync_handle = Some(handle);
-        self.sync_rx = Some(Arc::new(Mutex::new(reply_rx)));
-        self.sync_writebacks = Some(writebacks);
-        self.sync_root = Some(root.to_path_buf());
-        self.sync_phase = SyncPhase::Idle { last_cursor: 0 };
-        self.poll_sync_replies(cx);
-        cx.notify();
-    }
-
-    /// D109：从剪贴板读取同步令牌并写入平台密钥链（用户可触达的写入入口）。
-    ///
-    /// 剪贴板文本只在内存中短暂存在，校验通过后立即交给后端；任何状态文案与日志
-    /// 都不包含 token 原文。若后端已有令牌（或读取失败无法判断是否已有），先弹窗二次
-    /// 确认，避免静默覆盖用户既有的凭据。
-    fn set_sync_token_from_clipboard(&mut self, cx: &mut Context<Self>) {
-        let Some(clipboard) = cx.read_from_clipboard() else {
-            self.sync_token_diagnostic = Some("剪贴板中没有可读取的文本".to_owned());
-            cx.notify();
-            return;
-        };
-        let Some(raw) = clipboard.text() else {
-            self.sync_token_diagnostic = Some("剪贴板中没有文本令牌".to_owned());
-            cx.notify();
-            return;
-        };
-        let token = match validate_token(&raw) {
-            Ok(token) => token,
-            Err(error) => {
-                self.sync_token_diagnostic = Some(token_error_message(&error));
-                cx.notify();
-                return;
-            }
-        };
-        let store = platform_store();
-        // 读取失败时也按“可能已有令牌”处理：宁可多问一次，也不静默覆盖旧凭据。
-        let (needs_confirm, read_diagnostic) = match store.get() {
-            Ok(Some(_)) => (true, None),
-            Ok(None) => (false, None),
-            Err(error) => (true, Some(token_error_message(&error))),
-        };
-        if needs_confirm {
-            self.begin_dialog(cx);
-            let description = match read_diagnostic {
-                Some(reason) => format!(
-                    "无法确认密钥链中是否已有令牌（{reason}）。覆盖后旧令牌不可恢复，确认写入剪贴板中的新令牌？"
-                ),
-                None => {
-                    "系统密钥链中已有同步令牌，覆盖后旧令牌不可恢复。确认写入剪贴板中的新令牌？"
-                        .to_owned()
-                }
-            };
-            let dialog = rfd::AsyncMessageDialog::new()
-                .set_title("覆盖同步令牌")
-                .set_description(description)
-                .set_buttons(rfd::MessageButtons::YesNo);
-            cx.spawn(async move |this, cx| {
-                let confirmed = dialog.show().await == rfd::MessageDialogResult::Yes;
-                let _ = this.update(cx, |view, cx| {
-                    view.dialog_open = false;
-                    if confirmed {
-                        view.write_sync_token(store.as_ref(), token, cx);
-                    } else {
-                        view.sync_token_diagnostic = Some("已取消写入同步令牌".to_owned());
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        } else {
-            self.write_sync_token(store.as_ref(), token, cx);
-        }
-    }
-
-    /// 实际写入 token 并重启同步线程；状态提示只写结果，绝不回显 token。
-    fn write_sync_token(&mut self, store: &dyn TokenStore, token: String, cx: &mut Context<Self>) {
-        match store.set(&token) {
-            Ok(()) => {
-                // 先克隆根路径再调用 &mut self 方法，避免同一表达式里同时借用 self。
-                let root = self.sync_root.clone();
-                self.restart_sync(root.as_deref(), cx);
-                // restart_sync 会重置诊断；成功提示在它之后设置，确保用户看得见。
-                self.sync_token_diagnostic = Some("已存入系统密钥链".to_owned());
-            }
-            Err(error) => {
-                self.sync_token_diagnostic = Some(token_error_message(&error));
-                cx.notify();
-            }
-        }
-    }
-
-    /// 从同步线程收状态：短间隔轮询 + `WeakView::update` 回写，绝不跨线程改 GPUI 状态。
-    fn poll_sync_replies(&mut self, cx: &mut Context<Self>) {
-        let Some(rx) = self.sync_rx.clone() else {
-            return;
-        };
-        let stop = Arc::new(AtomicBool::new(false));
-        self.sync_poll_stop = Some(Arc::clone(&stop));
-        self.sync_reply_task = Task::ready(());
-        self.sync_reply_task = cx.spawn(async move |this, cx| {
-            loop {
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                let batch: Vec<SyncReply> = {
-                    let Ok(rx) = rx.lock() else { break };
-                    std::iter::from_fn(|| rx.try_recv().ok()).take(16).collect()
-                };
-                if batch.is_empty() {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    continue;
-                }
-                if this
-                    .update(cx, |view, cx| view.apply_sync_replies(batch, cx))
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        });
-    }
-
-    /// 应用同步线程回传的阶段/状态/解决结果；`SetupFailed` 视为未配置并释放线程句柄。
-    fn apply_sync_replies(&mut self, replies: Vec<SyncReply>, cx: &mut Context<Self>) {
-        // 一批里多条远端提示只合并成一次 SyncNow：绝不逐条覆盖本地/清 outbox。
-        let mut remote_changed = false;
-        for reply in replies {
-            match reply {
-                SyncReply::Phase(phase) => self.sync_phase = phase,
-                SyncReply::Status(status) => {
-                    // P0-1：先按上一轮状态判定横幅材料是否真变了，再覆盖状态快照。
-                    // 周期同步只推进游标/脏文档时保留 pending，用户才能完成二次确认。
-                    let current_doc_id = self.sync_current_doc_id();
-                    if should_clear_sync_pending(
-                        SyncPendingClearCause::Status {
-                            previous: self.sync_status.as_ref(),
-                            current: &status,
-                            current_doc_id: current_doc_id.as_deref(),
-                        },
-                        self.sync_pending_kind,
-                        self.sync_pending_doc_id.as_deref(),
-                    ) {
-                        self.clear_sync_pending();
-                    }
-                    self.sync_status = Some(status);
-                }
-                SyncReply::SetupFailed(reason) => {
-                    self.sync_phase = SyncPhase::Failed { reason };
-                    self.sync_handle = None;
-                    self.sync_rx = None;
-                    self.clear_sync_pending();
-                }
-                SyncReply::Resolved { doc_id, outcome } => {
-                    if let Some(text) = outcome.document_text {
-                        self.apply_resolved_document(doc_id.as_deref(), &text, cx);
-                    }
-                    self.clear_sync_pending();
-                }
-                SyncReply::RemoteChanged {
-                    workspaces,
-                    doc_ids,
-                    cursor_hint,
-                } => {
-                    // 只展示提示并标脏触发既有 sync_once；不在此处写文档或动 outbox。
-                    let _ = (workspaces, doc_ids, cursor_hint);
-                    remote_changed = true;
-                    self.sync_subscription_status = Some("收到远端变更提示 · 正在同步".to_owned());
-                }
-                SyncReply::SubscriptionFailed(reason) => {
-                    self.sync_subscription_status =
-                        Some(format!("订阅不可用（已回退周期同步）：{reason}"));
-                }
-            }
-        }
-        if remote_changed && let Some(handle) = self.sync_handle.as_ref() {
-            handle.sync_now();
-        }
-        cx.notify();
-    }
-
-    /// “立即同步”入口：只发一条命令，不直接读写 outbox，也不清冲突横幅。
-    fn request_sync_now(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.sync_handle.as_ref() {
-            handle.sync_now();
-        } else {
-            // 未配置时命令面板仍可用：保留已有原因（如地址非法/token 缺失），
-            // 避免把 restart_sync 的精确提示覆盖成一个孤零零的环境变量名。
-            let reason = match &self.sync_phase {
-                SyncPhase::NotConfigured { reason } | SyncPhase::Failed { reason } => {
-                    reason.clone()
-                }
-                _ => format!("同步未启动（检查 sync_server_url 与 {SYNC_TOKEN_ENV}）"),
-            };
-            self.sync_phase = SyncPhase::NotConfigured { reason };
-        }
-        cx.notify();
-    }
-
-    /// D92 watcher 的同一批事件转发给同步线程：先过滤，再由引擎只标脏。
-    fn forward_watch_events_to_sync(&self, events: &[WatchEvent]) {
-        let Some(handle) = self.sync_handle.as_ref() else {
-            return;
-        };
-        // 路径边界由 D91 事件与引擎的 `doc_id_from_path` 共同保证，这里只做格式过滤。
-        let filtered: Vec<WatchEvent> = events
-            .iter()
-            .filter(|event| forwardable_watch_event(event))
-            .cloned()
-            .collect();
-        handle.forward_events(filtered);
-    }
-
-    /// 一批 watch 事件的两个消费者：D92 语义保持原样，S5a 只追加同步标脏。
+    /// 一批 watch 事件逐个派发到 D92 的重载/横幅判定。
     fn apply_watch_batch(&mut self, events: Vec<WatchEvent>, cx: &mut Context<Self>) {
-        self.forward_watch_events_to_sync(&events);
         for event in events {
             self.apply_watch_event(event, cx);
         }
-    }
-
-    /// 当前文档的同步 `DocId`（工作区相对路径），供冲突横幅标注“当前文档”。
-    fn sync_current_doc_id(&self) -> Option<String> {
-        let root = self.sync_root.as_deref()?;
-        let path = canonicalize_watch_path(self.path.as_deref()?);
-        doc_id_for_path(root, &path)
-    }
-
-    /// 按同步 `DocId` 找已打开标签及其当前正文（活动标签实时读 `self.doc`）。
-    fn sync_tab_for_doc_id(&self, doc_id: &str) -> Option<(usize, String)> {
-        let root = self.sync_root.as_deref()?;
-        self.watch_tab_snapshot()
-            .into_iter()
-            .enumerate()
-            .find(|(_, tab)| {
-                tab.path
-                    .as_deref()
-                    .and_then(|path| doc_id_for_path(root, path))
-                    .as_deref()
-                    == Some(doc_id)
-            })
-            .map(|(index, tab)| (index, tab.text))
-    }
-
-    /// S5b 横幅三选一：破坏性选择第一次点只记待确认文案，第二次点“确认执行”才发命令。
-    fn handle_sync_choice(
-        &mut self,
-        kind: SyncBannerKind,
-        choice: SyncChoice,
-        target_doc_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let needs_confirmation = destructive_choice_confirmation_text(kind, choice).is_some();
-        let already_pending = self.sync_pending_choice == Some(choice)
-            && self.sync_pending_kind == Some(kind)
-            && self.sync_pending_doc_id == target_doc_id;
-        if needs_confirmation && !already_pending {
-            // 第一次点击：只记下来，横幅据此显示确认文案与“确认执行”按钮。
-            self.sync_pending_choice = Some(choice);
-            self.sync_pending_kind = Some(kind);
-            self.sync_pending_doc_id = target_doc_id;
-        } else {
-            self.send_sync_choice(kind, choice, target_doc_id);
-            self.clear_sync_pending();
-        }
-        cx.notify();
-    }
-
-    /// 清除待确认状态（发命令后、工作区重建或状态刷新时调用）。
-    fn clear_sync_pending(&mut self) {
-        self.sync_pending_choice = None;
-        self.sync_pending_kind = None;
-        self.sync_pending_doc_id = None;
-    }
-
-    /// 只经 `SyncHandle` 发解决命令；不读/写文件、不改 `Document`，也不触发网络同步。
-    fn send_sync_choice(
-        &self,
-        kind: SyncBannerKind,
-        choice: SyncChoice,
-        target_doc_id: Option<String>,
-    ) {
-        let Some(handle) = self.sync_handle.as_ref() else {
-            return;
-        };
-        match kind {
-            SyncBannerKind::Conflict => {
-                let Some(doc_id) = target_doc_id.or_else(|| self.sync_current_doc_id()) else {
-                    return;
-                };
-                let Some((_, local_text)) = self.sync_tab_for_doc_id(&doc_id) else {
-                    return;
-                };
-                handle.resolve_conflict(doc_id, choice, local_text);
-            }
-            SyncBannerKind::Confirmation => handle.resolve_snapshot(choice),
-        }
-    }
-
-    /// 把解决结果正文写回目标文件并重载对应标签；写盘失败时内存文档保持原样。
-    fn apply_resolved_document(
-        &mut self,
-        doc_id: Option<&str>,
-        text: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(id) = doc_id
-            .map(ToOwned::to_owned)
-            .or_else(|| self.sync_current_doc_id())
-        else {
-            return;
-        };
-        let Some(root) = self.sync_root.clone() else {
-            return;
-        };
-        let Some(path) = sync_write_path_for(&root, &id) else {
-            return;
-        };
-        // 先写盘再换内存文档：失败时保留 UI 原文，避免内存与磁盘出现分歧。
-        if let Err(error) = std::fs::write(&path, text.as_bytes()) {
-            self.sync_phase = SyncPhase::Failed {
-                reason: format!("写入同步解决结果失败：{error}"),
-            };
-            cx.notify();
-            return;
-        }
-        // 文档可能未打开（冲突列表含其它路径）：此时只写盘并刷新文件树。
-        if let Some((index, _)) = self.sync_tab_for_doc_id(&id) {
-            let target = watch_target(index, self.active);
-            self.reload_watch_tab(target, &path, text);
-        }
-        self.refresh_workspace(cx);
     }
 
     /// 把 D91 的工作区相对事件路径解析为规范化绝对路径，供纯函数按同一套规则比对。
@@ -7096,24 +6482,8 @@ impl DocView {
         let tabs = self.watch_tab_snapshot();
         let action =
             classify_watch_event(&normalized, &root, &tabs, self.active, disk_text.as_deref());
-        // D110：同步线程写盘后可能 watcher 先于 SyncReply（20ms vs 50ms 轮询）到达，
-        // 因此用共享登记表而不是回执消息判定；登记条目**无论是否命中都 remove**，
-        // 避免旧条目残留后把真正的外部修改误命中。字节校验由纯函数统一把关。
-        let writeback = self.sync_writebacks.as_ref().and_then(|map| {
-            let doc_id = doc_id_for_path(&root, normalized.path())?;
-            let Ok(mut guard) = map.lock() else {
-                return None;
-            };
-            guard.remove(&doc_id)
-        });
-        let hit = is_remote_writeback_reload(&action, writeback.as_deref());
-        match action {
-            WatchAction::Reload { target, path, text } if hit => {
-                self.apply_remote_writeback(target, &path, &text);
-            }
-            // 未命中/冲突/删除/重命名/回声一律原封不动走 D92 语义。
-            action => self.apply_watch_action(action),
-        }
+        // 修改/删除/重命名/回声全部按 D92 语义处理，没有远端写回的特殊分支。
+        self.apply_watch_action(action);
         // 回声、刷新树、冲突等所有分支都复用既有刷新逻辑（D72 展开态一并落盘）。
         self.refresh_workspace(cx);
     }
@@ -7194,83 +6564,6 @@ impl DocView {
                     tab.highlighter = None;
                     tab.find = FindState::default();
                     clamp(&mut tab.cursors);
-                }
-            }
-        }
-    }
-
-    /// D110：远端写回命中的增量替换路径（不整体重建 `Document`）。
-    ///
-    /// D92 的 `reload_watch_tab` 用 `Document::new` 整体重建，虽然简单却丢掉 undo/redo 与
-    /// 选区，让 D103 的核心增量 patch 在用户侧完全失效。这里对“本轮引擎写盘”产生的
-    /// `Reload` 改用 `RemotePatch` + `Document::apply_remote_patch`：文本增量替换、已有 undo
-    /// 历史由核心 remap 后保留，光标/选区按同一个 patch 映射。路径没变，绝不动 `self.path`/
-    /// `tabs[i].path`；undo/redo 栈也绝不清空。
-    ///
-    /// `saved_text` 必须同步改成新文本：否则下一次 watcher 再报同一份磁盘内容时，既有
-    /// `classify_modified` 会把它当成“外部修改”而弹 D92 冲突横幅（回声抑制失效）。
-    /// 派生缓存按 `reload_watch_tab` 相同范围失效；删除/读失败一律不走这里。
-    /// `patch` 为 `None`（文本已一致）或应用失败属防御性分支，回退整文档重载，绝不 panic。
-    fn apply_remote_writeback(&mut self, target: WatchTarget, path: &Path, new_text: &str) {
-        // 先取旧文本（拥有 String），避免同时持有 `self` 的可变借用去改文档。
-        let old_text = match target {
-            WatchTarget::Active => self.doc.text(),
-            WatchTarget::Tab(i) => match self.tabs.get(i) {
-                Some(tab) => tab.doc.text(),
-                None => {
-                    self.reload_watch_tab(target, path, new_text);
-                    return;
-                }
-            },
-        };
-        let Some(patch) = RemotePatch::from_texts(&old_text, new_text) else {
-            self.reload_watch_tab(target, path, new_text);
-            return;
-        };
-        let applied = match target {
-            WatchTarget::Active => self.doc.apply_remote_patch(&patch).is_ok(),
-            WatchTarget::Tab(i) => self
-                .tabs
-                .get_mut(i)
-                .map(|tab| tab.doc.apply_remote_patch(&patch).is_ok())
-                .unwrap_or(false),
-        };
-        if !applied {
-            // 过期/错位补丁（理论不应发生）：整文档重载保证内存与磁盘一致。
-            self.reload_watch_tab(target, path, new_text);
-            return;
-        }
-        match target {
-            WatchTarget::Active => {
-                // 必须在 patch 应用后取长度，新文本可能比旧文本长。
-                let len = self.doc.len();
-                remap_cursors_for_remote_patch(&mut self.cursors, &patch, len);
-                self.saved_text = Some(new_text.to_owned());
-                self.external_change = None;
-                self.read_failed = false;
-                self.layout = None;
-                self.highlighter = None;
-                self.find = FindState::default();
-                self.footnote_origin = None;
-                self.scroll_to_source_top = None;
-                self.caret_scroll_key = None;
-                self.content_height = px(0.);
-                self.scroll = gpui::ScrollHandle::new();
-                self.media.clear();
-                self.table_column_widths.clear();
-                self.table_row_heights.clear();
-                self.table_resizing = None;
-            }
-            WatchTarget::Tab(i) => {
-                if let Some(tab) = self.tabs.get_mut(i) {
-                    let len = tab.doc.len();
-                    remap_cursors_for_remote_patch(&mut tab.cursors, &patch, len);
-                    tab.saved_text = Some(new_text.to_owned());
-                    tab.external_change = None;
-                    tab.read_failed = false;
-                    tab.layout = None;
-                    tab.highlighter = None;
-                    tab.find = FindState::default();
                 }
             }
         }
@@ -7383,7 +6676,7 @@ impl DocView {
                         view.workspace_root = Some(parent.to_path_buf());
                         view.workspace = Some(Workspace::new(p));
                         view.tree_open = true;
-                        view.sync_workspace_watch(cx);
+                        view.setup_workspace_watch(cx);
                     }
                     // 与 `save_current` 同理：当前文档仍由 `self.doc` 持有，
                     // 标签快照等切走时再回写。
@@ -7416,24 +6709,14 @@ impl DocView {
 
 /// 视图释放时停掉 D91 监听：置停止标志让后台线程与前台轮询任务尽快退出，
 /// `watch_handle` 字段随视图一起 drop（D91 的 `WatchHandle` drop 即注销监听）。
-/// D102 同步线程同样随 `sync_handle = None` 收到 `Shutdown`（在独立线程 join），
-/// 轮询任务由停止标志退出。用 `Drop` 而非 `on_release` 回调，保证任何释放路径
-/// （关窗、切根）都不遗留 OS 监听器或同步线程。
+/// 用 `Drop` 而非 `on_release` 回调，保证任何释放路径（关窗、切根）都不遗留 OS 监听器。
 impl Drop for DocView {
     fn drop(&mut self) {
         if let Some(stop) = self.watch_stop.take() {
             stop.store(true, Ordering::SeqCst);
         }
-        if let Some(stop) = self.sync_poll_stop.take() {
-            stop.store(true, Ordering::SeqCst);
-        }
-        self.sync_reply_task = Task::ready(());
         self.watch_handle = None;
         self.watch_root = None;
-        self.sync_handle = None;
-        self.sync_rx = None;
-        self.sync_root = None;
-        self.sync_writebacks = None;
     }
 }
 
@@ -8272,132 +7555,11 @@ impl Render for DocView {
                 }
                 row.into_any_element()
             });
-        // D102 + D104：同步横幅复用 D92 的非模态样式与生命周期；三选一为 additive，
-        // “重试同步”仍保留原语义，冲突/快照的覆盖动作必须经二次确认才发命令。
-        let sync_banner_data = self
-            .sync_status
-            .as_ref()
-            .and_then(|status| sync_banner(status, self.sync_current_doc_id().as_deref()));
-        let sync_banner_el: Option<gpui::AnyElement> =
-            sync_banner_data.map(|banner: SyncBanner| {
-                // 待确认只在“同一横幅种类 + 同一目标文档 + 同一选择”下有效，
-                // 状态刷新或文档切换后自动失效，避免陈旧按钮把正文写到别处。
-                let pending_choice = self
-                    .sync_pending_choice
-                    .filter(|_| self.sync_pending_kind == Some(banner.kind))
-                    .filter(|_| self.sync_pending_doc_id == banner.target_doc_id);
-                let mut detail = format!("{}：{}", banner.title, banner.detail);
-                if let Some(choice) = pending_choice
-                    && let Some(text) = destructive_choice_confirmation_text(banner.kind, choice)
-                {
-                    detail.push_str("\n确认：");
-                    detail.push_str(&text);
-                }
-                let mut row = h_flex()
-                    .id("sync-conflict-banner")
-                    .w_full()
-                    .flex_none()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(palette.accent)
-                    .bg(palette.subtle)
-                    .text_sm()
-                    .child(div().flex_none().text_color(palette.accent).child("⚠"))
-                    .child(div().flex_1().min_w(px(0.)).child(detail));
-                if banner.action == Some(SyncBannerAction::Retry) {
-                    row = row.child(
-                        div()
-                            .id("sync-retry")
-                            .flex_none()
-                            .cursor_pointer()
-                            .px_2()
-                            .py_0p5()
-                            .rounded(px(3.))
-                            .bg(palette.code_bg)
-                            .on_click(cx.listener(|view, _ev, _window, cx| {
-                                view.request_sync_now(cx);
-                            }))
-                            .child("重试同步"),
-                    );
-                }
-                if pending_choice.is_some() {
-                    row = row.child(
-                        div()
-                            .id("sync-choice-cancel")
-                            .flex_none()
-                            .cursor_pointer()
-                            .px_2()
-                            .py_0p5()
-                            .rounded(px(3.))
-                            .bg(palette.code_bg)
-                            .on_click(cx.listener(|view, _ev, _window, cx| {
-                                // 显式取消与周期 Status 不同：无条件清除待确认态。
-                                if should_clear_sync_pending(
-                                    SyncPendingClearCause::Explicit,
-                                    view.sync_pending_kind,
-                                    view.sync_pending_doc_id.as_deref(),
-                                ) {
-                                    view.clear_sync_pending();
-                                }
-                                cx.notify();
-                            }))
-                            .child("取消"),
-                    );
-                }
-                for choice in banner.choices {
-                    let is_pending = pending_choice == Some(choice);
-                    let id = if is_pending {
-                        "sync-choice-confirm"
-                    } else {
-                        match choice {
-                            SyncChoice::KeepLocal => "sync-choice-keep",
-                            SyncChoice::UseRemote => "sync-choice-remote",
-                            SyncChoice::Merge => "sync-choice-merge",
-                        }
-                    };
-                    let label = if is_pending {
-                        "确认执行"
-                    } else {
-                        sync_choice_label(choice)
-                    };
-                    let kind = banner.kind;
-                    let target = banner.target_doc_id.clone();
-                    row = row.child(
-                        div()
-                            .id(id)
-                            .flex_none()
-                            .cursor_pointer()
-                            .px_2()
-                            .py_0p5()
-                            .rounded(px(3.))
-                            .bg(palette.code_bg)
-                            .on_click(cx.listener(move |view, _ev, _window, cx| {
-                                view.handle_sync_choice(kind, choice, target.clone(), cx);
-                            }))
-                            .child(label),
-                    );
-                }
-                row.into_any_element()
-            });
-        // D83 + D102：导出与同步提示在同一提示位拼接，互不覆盖；异常用强调色。
-        let (status_hint, status_hint_alert) = status_bar_hint_with_diagnostics(
-            self.export_status.as_ref(),
-            &self.sync_phase,
-            self.sync_status.as_ref(),
-            self.sync_token_diagnostic.as_deref(),
-            self.sync_subscription_status.as_deref(),
-        );
+        // D83：导出反馈占用状态栏右侧提示位，失败用强调色、进行中用链接色。
+        let (status_hint, status_hint_alert) = status_bar_hint(self.export_status.as_ref());
         let status_hint_color = if status_hint_alert {
             palette.accent
-        } else if self.export_status.is_some()
-            || matches!(
-                self.sync_phase,
-                SyncPhase::Running | SyncPhase::Success { .. }
-            )
-        {
+        } else if self.export_status.is_some() {
             palette.link
         } else {
             palette.muted
@@ -8547,8 +7709,6 @@ impl Render for DocView {
                             .child(tabbar_el)
                             // D92：外部变更横幅紧随标签栏，不随正文滚动（非模态）。
                             .children(external_banner)
-                            // D102：同步冲突/需确认横幅并列展示，同样不随正文滚动。
-                            .children(sync_banner_el)
                             .key_context("mazha-doc")
                             .on_action(cx.listener(|view, _: &InsertTab, _window, cx| {
                                 view.handle_tab_action(false, cx);
@@ -12641,7 +11801,7 @@ fn main() {
                 apply_theme_preference(settings.theme, window, cx);
                 let view = cx.new(|cx| DocView::new(path.as_ref(), settings.clone(), window, cx));
                 // D92：窗口建好即按当前工作区根启动一次监听；根变化/关窗由视图自身维护句柄。
-                view.update(cx, |view, cx| view.sync_workspace_watch(cx));
+                view.update(cx, |view, cx| view.setup_workspace_watch(cx));
                 // 打开即聚焦，键盘事件直接可用
                 let focus = view.read(cx).focus.clone();
                 window.focus(&focus, cx);
@@ -12657,33 +11817,27 @@ mod tests {
     use super::{
         BASE, BlockStyle, CHART_VERTICAL_PAD, CODE_RIGHT_INSET, CODE_TEXT_INSET,
         DEFAULT_STATUS_HINT, DisplayPos, Document, ExportFormat, ExportStatus, ExportStatusKind,
-        FootnoteOrigin, LocalSyncStatus, MATH_VERTICAL_PAD, QUOTE_BAND_INSET,
-        QUOTE_TEXT_RIGHT_INSET, RunStyle, SAMPLE, Settings, SyncPhase, app_menus,
-        block_line_px_with_mono, char_col_to_byte, chart_cache_key, chart_hit_rect,
-        chart_source_body, clipboard_markdown, code_block_wrap_width, collect_inline_texes,
-        collect_render_assets, copy_entry, dropped_link_markdown, export_default_file_name,
-        export_failure_text, export_format_label, export_progress_text, export_status_should_clear,
-        export_success_text, export_target, export_title, focus_line_range, footnote_jump,
-        hide_text_runs, horizontal_step, inline_links, inline_reveals, is_image_path,
-        is_markdown_file, join_math_body, markdown_image_path, math_cache_key, math_hit_rect,
-        math_inline_draw_geom, nearest_cell, oblique, pdf_base_dir, plan_imports,
-        quote_block_wrap_width, render_chart_preview, render_chart_svg, render_export,
-        render_export_with_assets, render_math_preview, reveal_inline, should_clear_sync_pending,
-        status_bar_hint, sync_write_path_for, table_arrow_step, table_entry_snap, to_gpui_runs,
-        typewriter_scroll_y, unique_import_path,
+        FootnoteOrigin, MATH_VERTICAL_PAD, QUOTE_BAND_INSET, QUOTE_TEXT_RIGHT_INSET, RunStyle,
+        SAMPLE, Settings, app_menus, block_line_px_with_mono, char_col_to_byte, chart_cache_key,
+        chart_hit_rect, chart_source_body, clipboard_markdown, code_block_wrap_width,
+        collect_inline_texes, collect_render_assets, copy_entry, dropped_link_markdown,
+        export_default_file_name, export_failure_text, export_format_label, export_progress_text,
+        export_status_should_clear, export_success_text, export_target, export_title,
+        focus_line_range, footnote_jump, hide_text_runs, horizontal_step, inline_links,
+        inline_reveals, is_image_path, is_markdown_file, join_math_body, markdown_image_path,
+        math_cache_key, math_hit_rect, math_inline_draw_geom, nearest_cell, oblique, pdf_base_dir,
+        plan_imports, quote_block_wrap_width, render_chart_preview, render_chart_svg,
+        render_export, render_export_with_assets, render_math_preview, reveal_inline,
+        status_bar_hint, table_arrow_step, table_entry_snap, to_gpui_runs, typewriter_scroll_y,
+        unique_import_path,
     };
-    // P0-1：待确认态失效判定的纯函数与类型（不依赖 GPUI，可直接单测契约）。
-    use super::{SyncBannerKind, SyncPendingClearCause};
     // D92：外部文件变更的纯函数与类型（无 GPUI 依赖，可直接单测契约）。
     use super::{
         ExternalBannerAction, ExternalChange, ExternalChangeBanner, ExternalChangeKind,
         NormalizedWatchEvent, WatchAction, WatchTabSnapshot, WatchTarget, classify_watch_event,
-        external_change_banner, external_change_status_text, is_remote_writeback_reload,
-        remap_cursors_for_remote_patch, safe_rename_target, should_block_save,
+        external_change_banner, external_change_status_text, safe_rename_target, should_block_save,
         should_block_save_as, watch_path_inside_root, watch_tab_by_path, watch_target,
     };
-    // D110：远端写回增量路径的纯函数与核心类型（无 GPUI 上下文依赖）。
-    use super::{Cursor, Edit, RemotePatch};
     use super::{decode_data_image, image_resource, point, px, size};
     use gpui_kit::{
         ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat, MenuItem, Resource,
@@ -12914,13 +12068,11 @@ mod tests {
         assert!(!export_status_should_clear(None, 7));
     }
 
-    /// D102：导出与同步提示共用一个状态栏位，二者互不覆盖且异常态用强调色。
+    /// D83：状态栏右侧提示只展示导出反馈，失败用强调色，无导出时显示快捷键提示。
     #[test]
-    fn status_bar_hint_combines_export_and_sync_without_overwrite() {
-        let sync_idle = SyncPhase::Idle { last_cursor: 4 };
-        let (text, alert) = status_bar_hint(None, &sync_idle, None);
-        assert!(text.contains(DEFAULT_STATUS_HINT), "{text}");
-        assert!(text.contains("同步空闲 · 游标 4"), "{text}");
+    fn status_bar_hint_shows_only_export_feedback() {
+        let (text, alert) = status_bar_hint(None);
+        assert_eq!(text, DEFAULT_STATUS_HINT);
         assert!(!alert);
 
         let export = ExportStatus {
@@ -12928,9 +12080,8 @@ mod tests {
             kind: ExportStatusKind::Progress,
             text: export_progress_text(ExportFormat::Pdf),
         };
-        let (text, alert) = status_bar_hint(Some(&export), &sync_idle, None);
+        let (text, alert) = status_bar_hint(Some(&export));
         assert!(text.contains("正在导出 PDF"), "{text}");
-        assert!(text.contains("同步空闲 · 游标 4"), "{text}");
         assert!(!text.contains(DEFAULT_STATUS_HINT), "{text}");
         assert!(!alert);
 
@@ -12939,209 +12090,9 @@ mod tests {
             kind: ExportStatusKind::Failure,
             text: export_failure_text(ExportFormat::Html, "磁盘满"),
         };
-        let (text, alert) = status_bar_hint(Some(&failure), &sync_idle, None);
+        let (text, alert) = status_bar_hint(Some(&failure));
         assert!(text.contains("导出 HTML 失败：磁盘满"), "{text}");
         assert!(alert);
-
-        let conflict = LocalSyncStatus {
-            conflict_docs: vec!["中文.md".into()],
-            ..LocalSyncStatus::default()
-        };
-        let (text, alert) = status_bar_hint(Some(&export), &sync_idle, Some(&conflict));
-        assert!(text.contains("冲突 1"), "{text}");
-        assert!(alert);
-    }
-
-    /// P0-1：周期 Status 只推进游标/脏文档时，横幅材料未变，待确认态必须保留。
-    #[test]
-    fn periodic_status_keeps_pending_confirmation() {
-        let conflict = LocalSyncStatus {
-            conflict_docs: vec!["笔记/冲突.md".into()],
-            dirty_docs: vec!["笔记/草稿.md".into()],
-            ..LocalSyncStatus::default()
-        };
-        // 模拟下一轮同步：游标前进、脏文档变化，但冲突横幅的种类/文案/目标都没变。
-        let mut periodic = conflict.clone();
-        periodic.last_cursor = periodic.last_cursor.next();
-        periodic.dirty_docs.push("笔记/新草稿.md".into());
-        assert!(!should_clear_sync_pending(
-            SyncPendingClearCause::Status {
-                previous: Some(&conflict),
-                current: &periodic,
-                current_doc_id: Some("笔记/冲突.md"),
-            },
-            Some(SyncBannerKind::Conflict),
-            Some("笔记/冲突.md"),
-        ));
-
-        // 快照确认横幅同理：周期状态不得让用户读完文案后的第二次点击失效。
-        let confirmation = LocalSyncStatus {
-            needs_confirmation: true,
-            ..LocalSyncStatus::default()
-        };
-        let mut periodic_confirmation = confirmation.clone();
-        periodic_confirmation.last_cursor = periodic_confirmation.last_cursor.next();
-        periodic_confirmation
-            .dirty_docs
-            .push("笔记/未推送.md".into());
-        assert!(!should_clear_sync_pending(
-            SyncPendingClearCause::Status {
-                previous: Some(&confirmation),
-                current: &periodic_confirmation,
-                current_doc_id: Some("笔记/当前.md"),
-            },
-            Some(SyncBannerKind::Confirmation),
-            Some("笔记/当前.md"),
-        ));
-    }
-
-    /// P0-1：需确认标志消失（或反向出现）时横幅材料变了，旧 pending 必须清除。
-    #[test]
-    fn status_clears_pending_when_confirmation_disappears() {
-        let previous = LocalSyncStatus {
-            needs_confirmation: true,
-            ..LocalSyncStatus::default()
-        };
-        let current = LocalSyncStatus::default();
-        assert!(should_clear_sync_pending(
-            SyncPendingClearCause::Status {
-                previous: Some(&previous),
-                current: &current,
-                current_doc_id: Some("a.md"),
-            },
-            Some(SyncBannerKind::Confirmation),
-            Some("a.md"),
-        ));
-
-        // 冲突待确认期间出现快照确认：横幅种类从 Conflict 切到 Confirmation。
-        let before = LocalSyncStatus {
-            conflict_docs: vec!["a.md".into()],
-            ..LocalSyncStatus::default()
-        };
-        let after = LocalSyncStatus {
-            needs_confirmation: true,
-            conflict_docs: vec!["a.md".into()],
-            ..LocalSyncStatus::default()
-        };
-        assert!(should_clear_sync_pending(
-            SyncPendingClearCause::Status {
-                previous: Some(&before),
-                current: &after,
-                current_doc_id: Some("a.md"),
-            },
-            Some(SyncBannerKind::Conflict),
-            Some("a.md"),
-        ));
-
-        // 引擎重建后没有上一轮状态（restart_sync 已清 sync_status），旧选择不可复用。
-        assert!(should_clear_sync_pending(
-            SyncPendingClearCause::Status {
-                previous: None,
-                current: &after,
-                current_doc_id: Some("a.md"),
-            },
-            Some(SyncBannerKind::Confirmation),
-            Some("a.md"),
-        ));
-    }
-
-    /// P0-1：冲突文档集合变化会让确认文案失效，必须重新点两次。
-    #[test]
-    fn status_clears_pending_when_conflict_set_changes() {
-        let previous = LocalSyncStatus {
-            conflict_docs: vec!["a.md".into()],
-            ..LocalSyncStatus::default()
-        };
-        let grown = LocalSyncStatus {
-            conflict_docs: vec!["a.md".into(), "b.md".into()],
-            ..LocalSyncStatus::default()
-        };
-        assert!(should_clear_sync_pending(
-            SyncPendingClearCause::Status {
-                previous: Some(&previous),
-                current: &grown,
-                current_doc_id: Some("a.md"),
-            },
-            Some(SyncBannerKind::Conflict),
-            Some("a.md"),
-        ));
-
-        // 原目标文档从冲突集合消失：目标变化同样必须清除。
-        let replaced = LocalSyncStatus {
-            conflict_docs: vec!["b.md".into()],
-            ..LocalSyncStatus::default()
-        };
-        assert!(should_clear_sync_pending(
-            SyncPendingClearCause::Status {
-                previous: Some(&previous),
-                current: &replaced,
-                current_doc_id: Some("a.md"),
-            },
-            Some(SyncBannerKind::Conflict),
-            Some("a.md"),
-        ));
-    }
-
-    /// P0-1：目标文档切换后，已记录的“确认执行”不能写到别处。
-    #[test]
-    fn status_clears_pending_when_target_doc_changes() {
-        let status = LocalSyncStatus {
-            conflict_docs: vec!["a.md".into(), "b.md".into()],
-            ..LocalSyncStatus::default()
-        };
-        assert!(should_clear_sync_pending(
-            SyncPendingClearCause::Status {
-                previous: Some(&status),
-                current: &status,
-                current_doc_id: Some("b.md"),
-            },
-            Some(SyncBannerKind::Conflict),
-            Some("a.md"),
-        ));
-    }
-
-    /// P0-1：显式取消不受周期状态判定影响，任何情况下仍清除（保持原语义）。
-    #[test]
-    fn explicit_cancel_always_clears_pending() {
-        let status = LocalSyncStatus {
-            conflict_docs: vec!["a.md".into()],
-            ..LocalSyncStatus::default()
-        };
-        // 同一材料下周期 Status 保留 pending，但取消按钮必须清除。
-        assert!(!should_clear_sync_pending(
-            SyncPendingClearCause::Status {
-                previous: Some(&status),
-                current: &status,
-                current_doc_id: Some("a.md"),
-            },
-            Some(SyncBannerKind::Conflict),
-            Some("a.md"),
-        ));
-        assert!(should_clear_sync_pending(
-            SyncPendingClearCause::Explicit,
-            Some(SyncBannerKind::Conflict),
-            Some("a.md"),
-        ));
-        // 显式清除是无条件入口，即便没有 pending 也返回 true（调用方照常清，行为不变）。
-        assert!(should_clear_sync_pending(
-            SyncPendingClearCause::Explicit,
-            None,
-            None,
-        ));
-    }
-
-    /// D104：解决结果的写回路径必须落在工作区根内，中文 DocId 原样保留。
-    #[test]
-    fn sync_write_path_rejects_escapes_and_keeps_cjk() {
-        let root = std::env::temp_dir();
-        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
-        assert_eq!(
-            sync_write_path_for(&root, "笔记/冲突.md").unwrap(),
-            canonical.join("笔记/冲突.md")
-        );
-        for bad in ["", "../逃逸.md", "/abs.md", "a/../b.md", "a\\b.md"] {
-            assert!(sync_write_path_for(&root, bad).is_none(), "{bad}");
-        }
     }
 
     /// D84：桌面侧真实渲染公式/图表，产出可被导出桥接层消费的自包含 SVG。
@@ -14275,134 +13226,6 @@ mod tests {
                 text: "new".to_owned(),
             }
         );
-    }
-
-    /// D110：插入时插入点前的光标不变、之后的平移，删除时区间内光标钳到末端；
-    /// anchor 与 caret 走同一套映射，IME `marked` 一律清空。
-    #[test]
-    fn d110_remote_writeback_remaps_cursors_on_insert_and_delete() {
-        let insert = RemotePatch::from_texts("abc", "abXYZc").unwrap();
-        let mut cursors = vec![
-            Cursor {
-                caret: 2,
-                anchor: None,
-                marked: Some(1..2),
-            },
-            Cursor {
-                caret: 3,
-                anchor: Some(1),
-                marked: None,
-            },
-        ];
-        remap_cursors_for_remote_patch(&mut cursors, &insert, "abXYZc".len());
-        assert_eq!(cursors[0].caret, 2);
-        assert_eq!(cursors[0].anchor, None);
-        assert!(cursors[0].marked.is_none());
-        assert_eq!(cursors[1].caret, 6);
-        assert_eq!(cursors[1].anchor, Some(1));
-
-        let delete = RemotePatch::from_texts("abXYZc", "abc").unwrap();
-        let mut cursors = vec![
-            Cursor {
-                caret: 4,
-                anchor: Some(5),
-                marked: Some(3..4),
-            },
-            Cursor {
-                caret: 6,
-                anchor: Some(2),
-                marked: None,
-            },
-        ];
-        remap_cursors_for_remote_patch(&mut cursors, &delete, 3);
-        assert_eq!(cursors[0].caret, 2);
-        assert_eq!(cursors[0].anchor, Some(2));
-        assert!(cursors[0].marked.is_none());
-        assert_eq!(cursors[1].caret, 3);
-        assert_eq!(cursors[1].anchor, Some(2));
-    }
-
-    /// D110：CJK/emoji 补丁必须停在字符边界，映射后的光标/anchor 不能切进多字节字符。
-    #[test]
-    fn d110_remote_writeback_remap_keeps_cjk_and_emoji_boundaries() {
-        let new_text = "你好🌿世界";
-        let patch = RemotePatch::from_texts("你好世界", new_text).unwrap();
-        assert_eq!(patch.range, 6..6);
-        assert_eq!(patch.text, "🌿");
-        let mut cursors = vec![
-            Cursor {
-                caret: 3,
-                anchor: None,
-                marked: None,
-            },
-            Cursor {
-                caret: 6,
-                anchor: Some(3),
-                marked: Some(4..6),
-            },
-            Cursor {
-                caret: 9,
-                anchor: None,
-                marked: None,
-            },
-        ];
-        remap_cursors_for_remote_patch(&mut cursors, &patch, new_text.len());
-        assert_eq!(cursors[0].caret, 3);
-        // 插入点上的光标（offset == range.start）按核心契约保持原位，不随插入文本后移。
-        assert_eq!(cursors[1].caret, 6);
-        assert_eq!(cursors[1].anchor, Some(3));
-        assert!(cursors[1].marked.is_none());
-        assert_eq!(cursors[2].caret, 13);
-        for cursor in &cursors {
-            assert!(new_text.is_char_boundary(cursor.caret));
-            if let Some(anchor) = cursor.anchor {
-                assert!(new_text.is_char_boundary(anchor));
-            }
-        }
-    }
-
-    /// D110：本地编辑产生的 undo 历史在远端 patch 后仍可撤销（核心 remap 生效）。
-    #[test]
-    fn d110_remote_writeback_preserves_local_undo_history() {
-        let mut doc = Document::new("你好世界");
-        doc.apply(Edit::Insert {
-            at: 12,
-            text: "！".into(),
-        })
-        .unwrap();
-        assert_eq!(doc.text(), "你好世界！");
-        let patch = RemotePatch::from_texts(&doc.text(), "远端：你好世界！").unwrap();
-        doc.apply_remote_patch(&patch).unwrap();
-        assert_eq!(doc.text(), "远端：你好世界！");
-        assert!(doc.can_undo());
-        assert!(doc.undo().is_some());
-        assert_eq!(doc.text(), "远端：你好世界");
-    }
-
-    /// D110：登记字节与磁盘文本不一致（旧条目/外部修改）时分类仍走原 `Reload` 判定，
-    /// 但不会被增量路径命中；脏标签的 `Conflict` 即使字节相同也绝不命中。
-    #[test]
-    fn d110_writeback_byte_mismatch_keeps_d92_semantics() {
-        let root = Path::new("/ws");
-        let clean = ws_tab("/ws/a.md", "old", Some("old"));
-        let action = classify_watch_event(&ws_modified("/ws/a.md"), root, &[clean], 0, Some("new"));
-        assert_eq!(
-            action,
-            WatchAction::Reload {
-                target: WatchTarget::Active,
-                path: PathBuf::from("/ws/a.md"),
-                text: "new".to_owned(),
-            }
-        );
-        assert!(!is_remote_writeback_reload(&action, None));
-        assert!(!is_remote_writeback_reload(&action, Some(&b"stale"[..])));
-        assert!(is_remote_writeback_reload(&action, Some(&b"new"[..])));
-
-        let dirty = ws_tab("/ws/a.md", "local", Some("old"));
-        let conflict =
-            classify_watch_event(&ws_modified("/ws/a.md"), root, &[dirty], 0, Some("new"));
-        assert!(matches!(conflict, WatchAction::Conflict { .. }));
-        assert!(!is_remote_writeback_reload(&conflict, Some(&b"new"[..])));
     }
 
     /// 脏标签的外部修改：绝不自动重载，挂冲突横幅并带上磁盘文本供用户二选一。
