@@ -37,3 +37,8 @@ pedantic = { level = "warn", priority = -1 }
 doc_markdown = "allow"
 # 占位/工具函数返回值不必强制 #[must_use]
 must_use_candidate = "allow"
+
+# 修复 jetscii 0.4.4 在 rustc 1.98 + x86_64 下把泛型关联常量传给 SSE4.2 intrinsic
+# immediate 的编译错误（D116）；仅 x86_64 路径受影响，API/版本与许可证不变。
+[patch.crates-io]
+jetscii = { path = "vendor/jetscii-0.4.4" }

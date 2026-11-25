@@ -87,3 +87,8 @@ objc2-core-video = { version = "0.3.2", default-features = false, features = [
 
 [dev-dependencies]
 tempfile = "3"
+
+# 修复 jetscii 0.4.4 在 rustc 1.98 + x86_64 下把泛型关联常量传给 SSE4.2 intrinsic
+# immediate 的编译错误（D116）；桌面是独立 workspace，需单独声明同一补丁。
+[patch.crates-io]
+jetscii = { path = "../../vendor/jetscii-0.4.4" }
