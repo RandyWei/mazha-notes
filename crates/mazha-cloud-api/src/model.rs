@@ -1,0 +1,477 @@
+//! 云空间数据模型（CLOUD-SPEC §2）。
+//!
+//! 所有字段按冻结契约定义；时间统一用 Unix 秒（`i64`），不引入日期库；
+//! 内容帧用字节序列表示，由 `mazha-crdt` 负责解释，本 crate 只做搬运与编解码。
+//! 元数据、权限与分享 token 只走普通 serde 结构，绝不进入 Y.Text。
+
+use serde::{Deserialize, Serialize};
+
+use crate::id::{DocUuid, FolderId, SpaceId, UserId};
+
+/// 云内容协议标识，`/api/v1/instance` 必须返回该值。
+pub const CONTENT_PROTOCOL: &str = "mazha-cloud/1";
+
+/// 运行模式：无云配置为 Local-only，配置实例并登录后进入 Cloud（D118）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    /// 纯本地模式：零云请求、零云状态文件、零云线程。
+    LocalOnly,
+    /// 云端为真相的模式：知识库、文档与分享由服务端管理。
+    Cloud,
+}
+
+impl RunMode {
+    /// 返回稳定的小写字符串表示，供配置解析与日志使用。
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::LocalOnly => "local_only",
+            Self::Cloud => "cloud",
+        }
+    }
+}
+
+/// 实例能力声明；由 `/api/v1/instance` 返回，客户端据此协商（CLOUD-SPEC §4.1）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceConfig {
+    /// 服务端 API 版本字符串；不兼容时客户端给出可读错误。
+    pub version: String,
+    /// 内容协议标识，冻结值为 `CONTENT_PROTOCOL`。
+    pub content_protocol: String,
+    /// 实例支持的能力名列表，例如 `sse`、`sha256-assets`。
+    pub capabilities: Vec<String>,
+    /// 是否开放本地账号自助注册；首个账号始终由管理员初始化。
+    pub registration_enabled: bool,
+    /// 单个附件的字节上限，0 表示服务端未声明上限。
+    pub max_upload_bytes: u64,
+    /// 是否为项目方运营的官方托管实例；仅用于展示，不改变功能与数据格式。
+    pub hosted: bool,
+}
+
+impl Default for InstanceConfig {
+    /// 默认实例配置：本地版协议、关闭注册、无能力声明、无附件上限、非托管。
+    fn default() -> Self {
+        Self {
+            version: "0.1.0".to_owned(),
+            content_protocol: CONTENT_PROTOCOL.to_owned(),
+            capabilities: Vec::new(),
+            registration_enabled: false,
+            max_upload_bytes: 0,
+            hosted: false,
+        }
+    }
+}
+
+/// 知识库角色；权限必须由服务端按该角色强制（D123）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpaceRole {
+    /// 知识库所有者，可改名、删除、管理成员与分享。
+    Owner,
+    /// 编辑者，可增删改文档与文件夹，但不能删除知识库。
+    Editor,
+    /// 只读者，仅能读取元数据、内容与导出。
+    Reader,
+}
+
+impl SpaceRole {
+    /// 返回协议中的小写角色名。
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Editor => "editor",
+            Self::Reader => "reader",
+        }
+    }
+
+    /// 是否允许写操作（建/改/删文档、文件夹与分享）。
+    #[must_use]
+    pub const fn can_write(&self) -> bool {
+        matches!(self, Self::Owner | Self::Editor)
+    }
+
+    /// 是否允许管理知识库本身（改名、归档、删除、成员管理）。
+    #[must_use]
+    pub const fn can_manage(&self) -> bool {
+        matches!(self, Self::Owner)
+    }
+}
+
+/// 知识库可见性。注意可见性**不等于整库分享**，不会生成整库链接（N7）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    /// 仅成员可见，不进入公开列举与搜索。
+    Private,
+    /// 有链接者可访问，但不进入搜索与枚举。
+    Unlisted,
+    /// 公开列举与搜索；仍不生成整库分享链接。
+    Public,
+}
+
+impl Visibility {
+    /// 返回协议中的小写可见性名。
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Unlisted => "unlisted",
+            Self::Public => "public",
+        }
+    }
+}
+
+/// 本地账号状态。首个注册的账号自动成为管理员。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountStatus {
+    /// 正常可登录。
+    Active,
+    /// 被管理员停用，不能登录。
+    Disabled,
+}
+
+impl AccountStatus {
+    /// 返回协议中的小写状态名。
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+/// 实例内本地账号（D130）。密码哈希只由服务端写入，客户端不应收到明文。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAccount {
+    /// 账号 ID，实例内唯一。
+    pub user_id: UserId,
+    /// 登录用户名。
+    pub username: String,
+    /// 服务端保存的密码哈希；客户端只应在管理员接口中看到该字段。
+    pub password_hash: String,
+    /// 创建时间，Unix 秒。
+    pub created_at: i64,
+    /// 账号当前状态。
+    pub status: AccountStatus,
+}
+
+/// 凭据类型：`pat` 供脚本/CLI，`session` 供浏览器，`device` 供设备授权码流程。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CredentialKind {
+    /// 个人访问令牌。
+    Pat,
+    /// 本地账号登录会话。
+    Session,
+    /// 设备授权码换取的令牌。
+    Device,
+}
+
+impl CredentialKind {
+    /// 返回协议中的小写类型名。
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pat => "pat",
+            Self::Session => "session",
+            Self::Device => "device",
+        }
+    }
+}
+
+/// 凭据元信息。token 本身不明文落库，这里只放哈希与授权范围（D123）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Credential {
+    /// token 的哈希值，服务端只存该值。
+    pub token_hash: String,
+    /// 凭据类型。
+    pub kind: CredentialKind,
+    /// 授权范围列表，例如 `space:read`、`doc:write`。
+    pub scopes: Vec<String>,
+    /// 过期时间，Unix 秒；`None` 表示不过期。
+    pub expires_at: Option<i64>,
+}
+
+/// 账号级存储根：一个账号对应一个 `CloudSpace`，其下可建多个知识库。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudSpace {
+    /// 该存储根所属账号。
+    pub space_owner: UserId,
+    /// 已用字节数。
+    pub used_bytes: u64,
+    /// 默认配额字节数，0 表示不限制。
+    pub quota_bytes: u64,
+}
+
+/// 知识库：云侧顶级目录，拥有稳定 `space_id` 与成员角色（D121）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeBase {
+    /// 知识库稳定 ID；改名不影响该值。
+    pub space_id: SpaceId,
+    /// URL 中使用的短名，实例内唯一。
+    pub slug: String,
+    /// 展示名称，可修改。
+    pub name: String,
+    /// 简介。
+    pub description: String,
+    /// 图标标识（例如 emoji 或内置图标名）；`None` 表示未设置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// 可见性，仅影响成员与公开列举，不构成整库分享。
+    pub visibility: Visibility,
+    /// 同级排序值，越小越靠前。
+    pub sort_order: i32,
+    /// 是否已归档；归档库默认不出现在日常列表中。
+    pub archived: bool,
+    /// 调用者在该库的角色：仅列表接口填充，创建/详情接口可为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<SpaceRole>,
+}
+
+/// 多级文件夹节点；`parent_id` 为 `None` 表示知识库根目录（D121）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    /// 文件夹稳定 ID。
+    pub folder_id: FolderId,
+    /// 所属知识库；跨空间移动不是合法操作。
+    pub space_id: SpaceId,
+    /// 父文件夹 ID；`None` 表示直接位于知识库根。
+    pub parent_id: Option<FolderId>,
+    /// 展示名称。
+    pub name: String,
+    /// 同级排序值。
+    pub sort_order: i32,
+}
+
+/// 云文档稳定元数据。`doc_uuid` 永不变化，改名只更新元数据（D120）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Document {
+    /// 云文档稳定 ID。
+    pub doc_uuid: DocUuid,
+    /// 所属知识库。
+    pub space_id: SpaceId,
+    /// 所在文件夹；`None` 表示知识库根目录。
+    pub folder_id: Option<FolderId>,
+    /// 文档标题，可变。
+    pub title: String,
+    /// 别名列表，用于搜索与 wiki-link 显示名。
+    pub aliases: Vec<String>,
+    /// 当前内容帧引用（服务端返回的 head 标识），不用于分享固定版本。
+    pub head: String,
+    /// 单调递增的元数据/内容版本号，用于冲突检测。
+    pub revision: u64,
+    /// 软删除时间，Unix 秒；`None` 表示未删除。
+    pub deleted_at: Option<i64>,
+    /// 同级排序值。
+    pub sort_order: i32,
+}
+
+/// 文档正文容器：Yjs v1 更新帧与校验标签（CLOUD-SPEC §5）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocBody {
+    /// 所属文档。
+    pub doc_uuid: DocUuid,
+    /// Yjs v1 全量/增量帧序列；由 `mazha-crdt` 解释，坏帧由服务端整批拒绝。
+    pub update_frames: Vec<Vec<u8>>,
+    /// 服务端合并后返回的实体标签，供下次增量拉取与幂等比对。
+    pub etag: String,
+}
+
+/// 历史快照，**只用于历史与回滚**，不提供固定版本分享（D129）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revision {
+    /// 快照 ID。
+    pub revision_id: String,
+    /// 所属文档。
+    pub doc_uuid: DocUuid,
+    /// 快照帧字节序列。
+    pub snapshot: Vec<u8>,
+    /// 创建该快照的作者。
+    pub author: UserId,
+    /// 创建时间，Unix 秒。
+    pub created_at: i64,
+    /// 摘要说明，可为空串。
+    pub summary: String,
+}
+
+/// 附件元信息；按内容哈希去重并维护引用计数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asset {
+    /// 内容哈希（例如 sha256 的十六进制表示）。
+    pub asset_hash: String,
+    /// 所属知识库。
+    pub space_id: SpaceId,
+    /// MIME 类型。
+    pub mime_type: String,
+    /// 字节数。
+    pub size_bytes: u64,
+    /// 被文档引用的次数；为 0 时可在到期清理中删除。
+    pub ref_count: u64,
+}
+
+/// 分享链接权限。首版固定为只读 `view`，没有编辑或整库变体（D124）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SharePermission {
+    /// 只读访问当前合并后的正文。
+    View,
+}
+
+impl SharePermission {
+    /// 返回协议中的小写权限名。
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::View => "view",
+        }
+    }
+}
+
+/// 文档级实时分享链接（D124 / D129）。
+///
+/// 目标**只有** `doc_uuid`，不含 `space_id`，也不绑定任何 revision。
+/// 服务端只存 `token_hash`；每次访问 `/s/{token}` 都读取文档当前内容。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareLink {
+    /// token 哈希；明文 token 只在创建响应里短暂出现。
+    pub token_hash: String,
+    /// 唯一目标类型：一篇文档的稳定 ID。
+    pub doc_uuid: DocUuid,
+    /// 权限固定为 `view`。
+    pub permission: SharePermission,
+    /// 可选密码哈希；`None` 表示无密码。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hash: Option<String>,
+    /// 过期时间，Unix 秒；`None` 表示不过期。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// 撤销时间，Unix 秒；`None` 表示未撤销。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+    /// 浏览计数，供管理员排查泄露。
+    pub view_count: u64,
+    /// 创建者账号 ID。
+    pub created_by: UserId,
+}
+
+impl ShareLink {
+    /// 判断分享链接在给定时刻是否仍然有效。
+    ///
+    /// `now` 为 Unix 秒；撤销与过期都即时失效（缓存页应返回 404/410）。
+    #[must_use]
+    pub fn is_active_at(&self, now: i64) -> bool {
+        if self.revoked_at.is_some() {
+            return false;
+        }
+        self.expires_at.is_none_or(|expires| now < expires)
+    }
+}
+
+/// 审计日志条目，供自部署管理员排查误删/泄露（CLOUD-SPEC §2.1）。
+///
+/// 契约硬约束：只能记录操作与对象标识，**绝不记录 token 或凭据**。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditLog {
+    /// 事件发生时间，Unix 秒。
+    pub created_at: i64,
+    /// 操作者账号。
+    pub actor: UserId,
+    /// 动作名，例如 `doc.delete`、`share.revoke`。
+    pub action: String,
+    /// 目标标识（空间、文件夹或文档的 ID 字符串），不含 token。
+    pub target_id: String,
+    /// 来源 IP；`None` 表示未采集。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    /// 用户代理；`None` 表示未采集。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+}
+
+/// 回收站中被软删除的实体快照；恢复时保留 `doc_uuid` 与原分享链接（C10）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeletedEntity {
+    /// 文档快照。
+    Document(Document),
+    /// 文件夹快照；恢复时需按原层级放回。
+    Folder(Folder),
+    /// 知识库快照。
+    KnowledgeBase(KnowledgeBase),
+}
+
+/// 回收站条目：原实体快照 + 删除者 + 计划彻底清理时间。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trash {
+    /// 被删除实体的完整快照。
+    pub entity: DeletedEntity,
+    /// 执行删除的账号。
+    pub deleted_by: UserId,
+    /// 计划彻底清理时间，Unix 秒；到期后实体与引用计数一并处理。
+    pub purge_at: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AccountStatus, CONTENT_PROTOCOL, CredentialKind, InstanceConfig, RunMode, ShareLink,
+        SharePermission, SpaceRole, Visibility,
+    };
+    use crate::id::{DocUuid, FolderId, SpaceId, UserId};
+
+    fn ids() -> (UserId, SpaceId, FolderId, DocUuid) {
+        (
+            UserId::new("用户-1").unwrap(),
+            SpaceId::new("space-甲").unwrap(),
+            FolderId::new("folder-一").unwrap(),
+            DocUuid::new("doc-文档").unwrap(),
+        )
+    }
+
+    #[test]
+    fn protocol_and_enum_representations_are_frozen() {
+        assert_eq!(CONTENT_PROTOCOL, "mazha-cloud/1");
+        assert_eq!(InstanceConfig::default().content_protocol, CONTENT_PROTOCOL);
+        assert_eq!(RunMode::LocalOnly.as_str(), "local_only");
+        assert_eq!(RunMode::Cloud.as_str(), "cloud");
+        assert_eq!(SpaceRole::Owner.as_str(), "owner");
+        assert_eq!(Visibility::Unlisted.as_str(), "unlisted");
+        assert_eq!(CredentialKind::Device.as_str(), "device");
+        assert_eq!(AccountStatus::Active.as_str(), "active");
+        assert_eq!(SharePermission::View.as_str(), "view");
+    }
+
+    #[test]
+    fn role_helpers_follow_server_enforcement_rules() {
+        assert!(SpaceRole::Owner.can_write());
+        assert!(SpaceRole::Editor.can_write());
+        assert!(!SpaceRole::Reader.can_write());
+        assert!(SpaceRole::Owner.can_manage());
+        assert!(!SpaceRole::Editor.can_manage());
+    }
+
+    #[test]
+    fn share_link_active_window() {
+        let (user, _, _, doc) = ids();
+        let link = ShareLink {
+            token_hash: "hash".to_owned(),
+            doc_uuid: doc,
+            permission: SharePermission::View,
+            password_hash: None,
+            expires_at: Some(100),
+            revoked_at: None,
+            view_count: 0,
+            created_by: user,
+        };
+        assert!(link.is_active_at(99));
+        assert!(!link.is_active_at(100));
+        let revoked = ShareLink {
+            revoked_at: Some(50),
+            ..link.clone()
+        };
+        assert!(!revoked.is_active_at(51));
+    }
+}
