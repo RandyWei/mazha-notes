@@ -1,6 +1,6 @@
 # Phase 5 同步联调检查清单
 
-> 本文用于 Phase 5（S0–S5b，版本 0.1.131 / D111–D115）**真实网络 + 真实 Keychain** 端到端联调，供执行者照单逐项勾选。
+> 本文用于 Phase 5（S0–S5b，版本 0.1.133 / D111–D117）**真实网络 + 真实 Keychain** 端到端联调，供执行者照单逐项勾选。
 >
 > 编写原则：**以代码为准**。本文所有状态栏文案、横幅标题/详情/按钮、CLI 参数、错误原因、文件路径均取自实际源码，不做臆测；与文档（`SPEC.md` / `SYNC-SPEC.md` / `HANDOFF.md`）冲突处见文末「文档与代码不一致」。
 >
@@ -97,6 +97,8 @@ cargo run -p mazha-sync-server -- \
 | `sync_interval_secs` | `10` | 被 `clamp_sync_interval` 夹到 5–3600s |
 
 > `reset_appearance()` 会保留同步配置；改外观不会清掉联调设置。
+>
+> D117（0.1.133）：上述配置在**启动时即独立校验**，不要求先打开工作区。URL/ID/token 有错会直接显示对应「同步未配置」原因；配置完整但尚未打开工作区时显示「同步未配置：未打开工作区」，打开文件/工作区后才启动同步线程。旧版本用「未设置服务端地址」当启动占位文案，容易误判为配置读取失败。
 
 **token 配置（二选一，优先级：密钥链 → 环境变量）**：
 
@@ -347,7 +349,8 @@ cargo run -p mazha-sync-server -- \
 
 | 现象（实际文案 / 特征） | 可能原因 | 处理 |
 | --- | --- | --- |
-| `同步未配置：未设置服务端地址（settings.json 的 sync_server_url）` | 设置字段缺失/空串 | 检查 `MAZHA_SETTINGS_PATH` 指向的文件与字段拼写 |
+| `同步未配置：未设置服务端地址（settings.json 的 sync_server_url）` | 设置字段缺失/空串；D117 起**启动时即可出现**，无需先打开工作区 | 检查实际读取的 `settings.json`（默认 macOS `~/Library/Application Support/Mazha/settings.json`）与字段拼写；可用 `fs_usage` 确认打开路径 |
+| `同步未配置：未打开工作区` | 配置校验通过，但还没打开工作区/文件，引擎未启动（D117） | 打开工作区里的 `.md` 文件；命令行需传**文件路径**（代码取其父目录作工作区根），不要只启动空 app |
 | `同步未配置：同步地址无效：{url}（只支持 http:// 或 https://）` | scheme 错误 | 改成 `http://` / `https://`；根地址不要带 `/sync/v0` |
 | 请求 404、服务端无 hello 记录 | `sync_server_url` 带上了 `/sync/v0` | 只填根地址，路径由 `HttpTransport` 拼 |
 | `同步未配置：缺少同步令牌（请存入系统密钥链或设置环境变量 MAZHA_SYNC_TOKEN）` | 两处 token 皆空 | 设置 env 或 Keychain；检查 env 是否被 shell 会话带偏 |

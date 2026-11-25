@@ -80,8 +80,9 @@ use settings::{FONT_STEP, Settings, ThemePreference, clamp_font_size, clamp_mono
 use sync::{
     SYNC_TOKEN_ENV, SyncBanner, SyncBannerAction, SyncBannerKind, SyncChoice, SyncHandle,
     SyncPhase, SyncReply, SyncSetupError, SyncWritebacks, destructive_choice_confirmation_text,
-    doc_id_for_path, forwardable_watch_event, open_provider, resolve_config_with_diagnostic,
-    spawn_sync, sync_banner, sync_choice_label, sync_status_is_alert, sync_status_text,
+    doc_id_for_path, forwardable_watch_event, initial_sync_phase, open_provider,
+    resolve_config_with_diagnostic, spawn_sync, sync_banner, sync_choice_label,
+    sync_status_is_alert, sync_status_text,
 };
 use token_store::{
     TokenStore, TokenStoreError, platform_store, resolve_token, token_error_message, validate_token,
@@ -3508,6 +3509,16 @@ impl DocView {
         };
         let mut settings = settings;
         settings.normalize();
+        // D117：启动即校验 URL/ID/token，未绑定工作区时也不再用 URL 缺失当占位。
+        // token 仍走 D109 的密钥链优先链；引擎本身只在工作区确定后由 restart_sync 启动。
+        let sync_phase = match resolve_token(platform_store().as_ref()) {
+            Ok(resolution) => {
+                initial_sync_phase(&settings, Some(&resolution.token), resolution.diagnostic)
+            }
+            Err(error) => SyncPhase::NotConfigured {
+                reason: token_error_message(&error),
+            },
+        };
         let theme = cx.theme();
         let palette = Palette::from_theme(theme);
         // 先复制字体信息，结束 `theme` 对 `cx` 的不可变借用，后面注册焦点订阅需可变借用。
@@ -3629,9 +3640,7 @@ impl DocView {
             sync_rx: None,
             sync_poll_stop: None,
             sync_reply_task: Task::ready(()),
-            sync_phase: SyncPhase::NotConfigured {
-                reason: SyncSetupError::NotConfigured.message(),
-            },
+            sync_phase,
             sync_status: None,
             sync_root: None,
             sync_writebacks: None,
@@ -6637,7 +6646,7 @@ impl DocView {
         self.clear_sync_pending();
         let Some(root) = root else {
             self.sync_phase = SyncPhase::NotConfigured {
-                reason: "未打开工作区".to_owned(),
+                reason: SyncSetupError::NoWorkspace.message(),
             };
             cx.notify();
             return;

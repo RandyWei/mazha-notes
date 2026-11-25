@@ -94,6 +94,10 @@ fn forget_removed_writebacks(map: &SyncWritebacks, writes: &[LocalWriteAction]) 
 pub enum SyncSetupError {
     /// 没填服务端地址（这是“未配置”，不是错误）。
     NotConfigured,
+    /// 配置本身可用，但还没打开工作区，引擎无法绑定文件系统（D117）。
+    ///
+    /// 启动阶段独立校验配置后用它替代原先 hardcoded 的 URL 缺失占位文案。
+    NoWorkspace,
     /// 服务端地址不是 `http(s)://` 或缺少 host。
     InvalidServerUrl(String),
     /// 工作区 ID 非法（空/控制字符）。
@@ -120,6 +124,7 @@ impl SyncSetupError {
     pub fn message(&self) -> String {
         match self {
             Self::NotConfigured => "未设置服务端地址（settings.json 的 sync_server_url）".into(),
+            Self::NoWorkspace => "未打开工作区".into(),
             Self::InvalidServerUrl(url) => {
                 format!("同步地址无效：{url}（只支持 http:// 或 https://）")
             }
@@ -180,6 +185,31 @@ pub struct SyncConfig {
     /// D108：从 http(s) 根 URL 推导出的 ws(s) 订阅 URL。
     pub subscription_url: String,
     /// D109：非阻断诊断（如平台密钥链不可用、env 回退中）。
+    pub token_diagnostic: Option<String>,
+}
+
+/// 与工作区无关的同步配置校验结果（D117）。
+///
+/// 这些字段在启动时即可确定，不必等用户打开工作区；只有 `workspace_id` 的
+/// **回退**依赖工作区根路径，因此这里只保存显式配置的 ID，缺省留给
+/// [`resolve_config_with_diagnostic`] 在绑定 root 时补齐。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncInputs {
+    /// 已校验、去掉尾部 `/` 的服务端根 URL。
+    pub server_url: String,
+    /// settings.json 中显式填写的工作区 ID；`None` 表示需回退到根路径。
+    pub configured_workspace_id: Option<WorkspaceId>,
+    /// 已解析的设备 ID（显式值或 hostname 回退）。
+    pub device_id: DeviceId,
+    /// hostname 回退生成、调用方需写回 settings 的 ID。
+    pub generated_device_id: Option<String>,
+    /// 周期同步间隔。
+    pub interval: Duration,
+    /// 只在内存中的 Bearer token。
+    pub token: String,
+    /// 从 http(s) 根 URL 推导出的 ws(s) 订阅 URL。
+    pub subscription_url: String,
+    /// 非阻断 token 诊断。
     pub token_diagnostic: Option<String>,
 }
 
@@ -273,31 +303,43 @@ pub fn resolve_config(
     resolve_config_with_diagnostic(settings, root, token, None)
 }
 
-/// D108/D109：与 [`resolve_config`] 相同，但携带 token 来源诊断并推导订阅 URL。
+/// D117：只校验与工作区无关的同步输入，供启动阶段立即给出准确状态。
+///
+/// 错误优先级与旧的统一入口保持一致：URL → 显式工作区 ID → 设备 ID → token。
+/// 省略的 `workspace_id` 不在这里用根路径回退（那需要工作区），保留 `None`
+/// 交给 [`resolve_config_with_diagnostic`] 在绑定 root 时补齐。
 ///
 /// # Errors
-/// 配置缺失或非法返回对应 [`SyncSetupError`]；订阅 URL 推导失败视为服务端地址非法。
-pub fn resolve_config_with_diagnostic(
+/// 缺字段或非法值返回对应 [`SyncSetupError`]，错误码与中文文案完全沿用旧入口。
+pub fn validate_sync_inputs(
     settings: &Settings,
-    root: &Path,
     token: Option<&str>,
     token_diagnostic: Option<String>,
-) -> Result<SyncConfig, SyncSetupError> {
+) -> Result<SyncInputs, SyncSetupError> {
     let server_url = settings
         .sync_server_url
         .as_deref()
         .ok_or(SyncSetupError::NotConfigured)?;
     validate_server_url(server_url)?;
     let server_url = server_url.trim().trim_end_matches('/').to_owned();
-    let workspace_raw = settings
+
+    // 显式 ID 在启动阶段就能校验；缺省才留给工作区根路径回退。
+    let configured_workspace_id = match settings
         .sync_workspace_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| workspace_fallback_id(root));
-    let workspace_id = WorkspaceId::new(workspace_raw.clone())
-        .map_err(|_| SyncSetupError::InvalidWorkspaceId(workspace_raw))?;
+    {
+        Some(id) => {
+            let raw = id.to_owned();
+            Some(
+                WorkspaceId::new(raw.clone())
+                    .map_err(|_| SyncSetupError::InvalidWorkspaceId(raw))?,
+            )
+        }
+        None => None,
+    };
+
     let (device_raw, generated_device_id) = match settings
         .sync_device_id
         .as_deref()
@@ -312,6 +354,7 @@ pub fn resolve_config_with_diagnostic(
     };
     let device_id = DeviceId::new(device_raw.clone())
         .map_err(|_| SyncSetupError::InvalidDeviceId(device_raw))?;
+
     let token = token
         .map(str::trim)
         .filter(|token| !token.is_empty())
@@ -326,15 +369,69 @@ pub fn resolve_config_with_diagnostic(
             .map(clamp_sync_interval)
             .unwrap_or(DEFAULT_SYNC_INTERVAL_SECS),
     );
-    Ok(SyncConfig {
+
+    Ok(SyncInputs {
         server_url,
-        workspace_id,
+        configured_workspace_id,
         device_id,
+        generated_device_id,
         interval,
         token,
-        generated_device_id,
         subscription_url,
         token_diagnostic,
+    })
+}
+
+/// D117：启动阶段（尚未绑定工作区）应显示的同步状态。
+///
+/// 配置问题直接暴露具体原因，避免再拿“未设置服务端地址”当占位误导；
+/// 配置完整但没有工作区时明确提示未打开工作区，引擎仍要等工作区才启动。
+#[must_use]
+pub fn initial_sync_phase(
+    settings: &Settings,
+    token: Option<&str>,
+    token_diagnostic: Option<String>,
+) -> SyncPhase {
+    match validate_sync_inputs(settings, token, token_diagnostic) {
+        Err(error) => SyncPhase::NotConfigured {
+            reason: error.message(),
+        },
+        Ok(_) => SyncPhase::NotConfigured {
+            reason: SyncSetupError::NoWorkspace.message(),
+        },
+    }
+}
+
+/// D108/D109：与 [`resolve_config`] 相同，但携带 token 来源诊断并推导订阅 URL。
+///
+/// D117：与工作区无关的字段全部复用 [`validate_sync_inputs`]，这里只补 root 依赖的
+/// `workspace_id` 回退，避免配置错误被工作区生命周期遮蔽。
+///
+/// # Errors
+/// 配置缺失或非法返回对应 [`SyncSetupError`]；订阅 URL 推导失败视为服务端地址非法。
+pub fn resolve_config_with_diagnostic(
+    settings: &Settings,
+    root: &Path,
+    token: Option<&str>,
+    token_diagnostic: Option<String>,
+) -> Result<SyncConfig, SyncSetupError> {
+    let inputs = validate_sync_inputs(settings, token, token_diagnostic)?;
+    let workspace_id = match inputs.configured_workspace_id {
+        Some(id) => id,
+        None => {
+            let raw = workspace_fallback_id(root);
+            WorkspaceId::new(raw.clone()).map_err(|_| SyncSetupError::InvalidWorkspaceId(raw))?
+        }
+    };
+    Ok(SyncConfig {
+        server_url: inputs.server_url,
+        workspace_id,
+        device_id: inputs.device_id,
+        interval: inputs.interval,
+        token: inputs.token,
+        generated_device_id: inputs.generated_device_id,
+        subscription_url: inputs.subscription_url,
+        token_diagnostic: inputs.token_diagnostic,
     })
 }
 
@@ -1185,6 +1282,100 @@ mod tests {
         ] {
             assert!(validate_server_url(url).is_err(), "{url}");
         }
+    }
+
+    /// D117：启动时缺 URL 必须立刻报 URL，不能拿它当“尚未打开工作区”的占位。
+    #[test]
+    fn initial_sync_phase_reports_missing_url_before_workspace() {
+        let phase = initial_sync_phase(&Settings::default(), Some("secret-token"), None);
+        assert_eq!(
+            sync_phase_text(&phase),
+            "同步未配置：未设置服务端地址（settings.json 的 sync_server_url）"
+        );
+    }
+
+    /// D117：非法 scheme 与缺 token 都在启动阶段暴露，优先级沿用旧入口。
+    #[test]
+    fn initial_sync_phase_reports_bad_scheme_and_missing_token() {
+        let bad_url = Settings {
+            sync_server_url: Some("ftp://host".into()),
+            ..Settings::default()
+        };
+        let phase = initial_sync_phase(&bad_url, Some("secret-token"), None);
+        assert_eq!(
+            sync_phase_text(&phase),
+            "同步未配置：同步地址无效：ftp://host（只支持 http:// 或 https://）"
+        );
+
+        let missing_token = Settings {
+            sync_server_url: Some("http://host:8787".into()),
+            sync_workspace_id: Some("ws-1".into()),
+            sync_device_id: Some("dev-a".into()),
+            ..Settings::default()
+        };
+        let phase = initial_sync_phase(&missing_token, None, None);
+        assert_eq!(
+            sync_phase_text(&phase),
+            "同步未配置：缺少同步令牌（请存入系统密钥链或设置环境变量 MAZHA_SYNC_TOKEN）"
+        );
+    }
+
+    /// D117：显式工作区 ID 非法时无需等待工作区即可判定。
+    #[test]
+    fn initial_sync_phase_rejects_invalid_explicit_workspace_id() {
+        let settings = Settings {
+            sync_server_url: Some("http://host:8787".into()),
+            sync_workspace_id: Some("ws\n1".into()),
+            sync_device_id: Some("dev-a".into()),
+            ..Settings::default()
+        };
+        let phase = initial_sync_phase(&settings, Some("secret-token"), None);
+        assert_eq!(
+            sync_phase_text(&phase),
+            "同步未配置：同步工作区 ID 无效：ws\n1"
+        );
+    }
+
+    /// D117：配置完整但没工作区时提示“未打开工作区”，不再误导为 URL 缺失。
+    #[test]
+    fn initial_sync_phase_waits_for_workspace_when_inputs_are_valid() {
+        let settings = Settings {
+            sync_server_url: Some("http://172.27.74.7:8787".into()),
+            sync_workspace_id: Some("ws-1".into()),
+            sync_device_id: Some("dev-A".into()),
+            sync_interval_secs: Some(10),
+            ..Settings::default()
+        };
+        let phase = initial_sync_phase(&settings, Some("dev-token-a"), None);
+        assert_eq!(sync_phase_text(&phase), "同步未配置：未打开工作区");
+    }
+
+    /// D117：拆出的 `SyncInputs` 保留显式 ID/设备/订阅 URL，绑定 root 后行为不回归。
+    #[test]
+    fn validate_sync_inputs_feeds_resolve_without_changing_results() {
+        let settings = Settings {
+            sync_server_url: Some("https://sync.example.com/mz/".into()),
+            sync_workspace_id: Some("ws-1".into()),
+            sync_device_id: Some("dev-a".into()),
+            sync_interval_secs: Some(9000),
+            ..Settings::default()
+        };
+        let inputs = validate_sync_inputs(&settings, Some("secret-token"), None).unwrap();
+        assert_eq!(inputs.server_url, "https://sync.example.com/mz");
+        assert_eq!(inputs.configured_workspace_id.unwrap().as_str(), "ws-1");
+        assert_eq!(inputs.interval, Duration::from_secs(3600));
+        assert_eq!(
+            inputs.subscription_url,
+            "wss://sync.example.com/mz/sync/v0/subscribe"
+        );
+
+        // 显式 ID 优先于 root 回退；root 只在缺省时参与。
+        let config =
+            resolve_config_with_diagnostic(&settings, &path_buf("/tmp/ws"), Some("t"), None)
+                .unwrap();
+        assert_eq!(config.workspace_id.as_str(), "ws-1");
+        assert_eq!(config.device_id.as_str(), "dev-a");
+        assert_eq!(config.generated_device_id, None);
     }
 
     #[test]

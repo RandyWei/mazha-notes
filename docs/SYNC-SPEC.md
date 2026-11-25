@@ -616,6 +616,7 @@ MetaChange =
 - 命令通道：`SyncNow`（手动/周期）、`WatchEvents(Vec<WatchEvent>)`（只标脏）、
   `Shutdown`；回传通道：`SyncState`（未配置/同步中/成功/失败与游标）、
   `SyncStatus`（`LocalSyncStatus` 快照）与启动失败原因。
+- 启动阶段先用 `validate_sync_inputs` 独立校验与工作区无关的配置（URL、显式工作区/设备 ID、token、订阅 URL、间隔，D117）：配置错立刻显示对应原因，配置完整但没工作区显示“未打开工作区”；这缓解了旧实现把 URL 缺失当占位文案的误导，不改变引擎生命周期。
 - 工作区根确定后（`sync_workspace_watch`）启动一条线程；根变化时先 `Shutdown`
   旧线程再用当前 `FileSystemProvider`/root 重建引擎。`DocView` drop 时发
   `Shutdown` 并 join（join 放到独立等待线程，避免阻塞 GPUI 主线程）。
@@ -625,7 +626,8 @@ MetaChange =
   把同一批 `WatchEvent` 过滤后转发给同步线程（只标脏），不另起 watcher；
   D92 的回声抑制、脏标签横幅与保存拦截语义不变。
 - UI 回写统一走 `cx.spawn` + `WeakView::update`，禁止跨线程直接改 GPUI 状态；
-  无配置/无 token 时不启动线程，状态显示“未配置”。
+  无配置/无 token 时不启动线程，状态由 D117 的启动校验给出具体未配置原因，
+  不再统一显示“未设置服务端地址”。
 
 #### 5.10.2 配置与密钥边界
 
@@ -639,6 +641,11 @@ MetaChange =
   非法配置在状态栏明确提示、不 panic。
 - `server_url` 只接受 `http://` / `https://`，且必须有非空 host、无空白/控制
   字符；生产 TLS 由反向代理终结（D100），代码不做自签证书。
+- D117：`validate_sync_inputs` 在启动时校验上述**不依赖 root** 的字段，返回
+  `SyncInputs`（显式工作区 ID 保留为 `Option`，设备回退与 token 一并解析）；
+  `resolve_config_with_diagnostic` 只补 root 依赖的工作区 ID 回退并组装
+  `SyncConfig`。错误优先级仍是 URL → 工作区 ID → 设备 ID → token，错误码与
+  文案不变；`SyncSetupError::NoWorkspace` 专用于“配置就绪但尚未打开工作区”。
 
 #### 5.10.3 状态、冲突与保护边界
 
