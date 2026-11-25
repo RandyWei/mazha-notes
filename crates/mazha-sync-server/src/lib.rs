@@ -21,8 +21,8 @@ pub mod subscription;
 
 pub use auth::{AuthError, TokenAuth, TokenRule, bearer_token};
 pub use http::{
-    CONTENT_TYPE, HttpRequest, HttpResponse, handle_request, run_server, serve, status_for,
-    subscribe_handshake,
+    CONTENT_TYPE, HttpRequest, HttpResponse, MAX_CONCURRENT_SUBSCRIPTIONS, MAX_HTTP_BODY_BYTES,
+    handle_request, run_server, serve, status_for, subscribe_handshake,
 };
 pub use service::{SyncService, error_payload};
 pub use store::{FileSyncStore, LogEntry, StoreError, SyncStore, WorkspaceState};

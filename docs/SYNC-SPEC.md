@@ -1,12 +1,12 @@
 # 码札（Mazha）同步 SPEC 草案
 
-> 状态：**S0 方向已确认（D95-D97）；S1 纯模型已实现（D98）；S2 协议/会话/假 transport 契约已定并实现（D99，见 §5.7 / §6.4）；S3 线上字节编码/持久化服务端/真实 HTTP 传输已实现（D100，见 §5.8 / §7.4 / §9.4）；S4 本地工作区同步编排契约已定并实现（D101，见 §5.9 / §9.5 / §11.3）；S5a 桌面接入第一批契约已定并实现（D102，见 §5.10 / §9.6 / §11.4）；S5b 第一批（增量 Document patch + 合并/覆盖交互）契约已定并实现（D103/D104，见 §5.11 / §9.7 / §11.5）；S5b 第二批本批（墓碑 GC + 快照压缩 + 已确认状态持久化）契约已定并实现（D105/D106/D107，见 §5.12 / §5.8.5 / §7.4.5）；S-08 桌面接线补遗（D110，0.1.129，见 §5.11.1 / §11.5）**
+> 状态：**S0 方向已确认（D95-D97）；S1 纯模型已实现（D98）；S2 协议/会话/假 transport 契约已定并实现（D99，见 §5.7 / §6.4）；S3 线上字节编码/持久化服务端/真实 HTTP 传输已实现（D100，见 §5.8 / §7.4 / §9.4）；S4 本地工作区同步编排契约已定并实现（D101，见 §5.9 / §9.5 / §11.3）；S5a 桌面接入第一批契约已定并实现（D102，见 §5.10 / §9.6 / §11.4）；S5b 第一批（增量 Document patch + 合并/覆盖交互）契约已定并实现（D103/D104，见 §5.11 / §9.7 / §11.5）；S5b 第二批（墓碑 GC + 快照压缩 + 已确认状态持久化）契约已定并实现（D105/D106/D107，见 §5.12 / §5.8.5 / §7.4.5）；S-08 桌面接线补遗（D110，0.1.129，见 §5.11.1 / §11.5）；**联调前 P0 阻断修复（D111/D112，0.1.130，见 §5.7.4 / §5.13.2 / §7.4.6）；联调前二次确认与写回时序修复（D113/D114，0.1.131，见 §5.11.1 / §5.13.3 / §11.5）；服务端韧性修复（D115，0.1.131，见 §7.4.6）**
 >
 > 日期：2026-11-24
 >
-> 关联：`SPEC.md` §4.3、§5、§6.2、§6.5、§10 Phase 5、§14 D24/D91-D110；`HANDOFF.md` 下一步为 S5b 补遗（D110 桌面接线）后的实际使用反馈与真机联调
+> 关联：`SPEC.md` §4.3、§5、§6.2、§6.5、§10 Phase 5、§14 D24/D91-D115；`HANDOFF.md` 下一步为联调前 P0/P1 修复（D111–D115）后的 E1–E8 真机联调
 >
-> 目标：为“服务端/传输与跨设备删除墓碑”提供独立设计边界；本文不替代 `SPEC.md`（单一事实来源），S0 已确认的高优先级项由 D95-D97 记录，S1 数据结构契约由 D98 与 `SPEC.md` §6.5 记录，S2 内存协议/会话契约由 D99 与本文件 §5.7 / §6.4 记录，S3 线上字节编码/持久化服务端/真实 HTTP 传输由 D100 与本文件 §5.8 / §7.4 / §9.4 记录，S4 本地文件⇄名册编排与本地持久化由 D101 与本文件 §5.9 / §9.5 记录，S5a 桌面周期/手动同步与状态/冲突提示由 D102 与本文件 §5.10 / §9.6 / §11.4 记录，S5b 第一批的增量 patch 与显式合并/覆盖交互由 D103/D104 与本文件 §5.11 / §9.7 / §11.5 记录。S5b 第二批本批的墓碑 GC（D105）、快照压缩（D106）与已确认状态持久化（D107）见 §5.12 / §5.8.5 / §7.4.5；**WebSocket 订阅与平台安全存储仍留第三批**。S-08 的**桌面接线补遗**（D110 / 0.1.129）见 §5.11.1 与 §11.5：D103 的核心结论不变，只在桌面把同步写回与 watcher 的分类结果接起来。
+> 目标：为“服务端/传输与跨设备删除墓碑”提供独立设计边界；本文不替代 `SPEC.md`（单一事实来源），S0 已确认的高优先级项由 D95-D97 记录，S1 数据结构契约由 D98 与 `SPEC.md` §6.5 记录，S2 内存协议/会话契约由 D99 与本文件 §5.7 / §6.4 记录，S3 线上字节编码/持久化服务端/真实 HTTP 传输由 D100 与本文件 §5.8 / §7.4 / §9.4 记录，S4 本地文件⇄名册编排与本地持久化由 D101 与本文件 §5.9 / §9.5 记录，S5a 桌面周期/手动同步与状态/冲突提示由 D102 与本文件 §5.10 / §9.6 / §11.4 记录，S5b 第一批的增量 patch 与显式合并/覆盖交互由 D103/D104 与本文件 §5.11 / §9.7 / §11.5 记录。S5b 第二批的墓碑 GC（D105）、快照压缩（D106）与已确认状态持久化（D107）见 §5.12 / §5.8.5 / §7.4.5；**WebSocket 订阅与平台安全存储已由 D108/D109 在第三批实现（§5.13 / §7.4.6）**。S-08 的**桌面接线补遗**（D110 / 0.1.129）见 §5.11.1 与 §11.5：D103 的核心结论不变，只在桌面把同步写回与 watcher 的分类结果接起来。
 
 ---
 
@@ -379,7 +379,11 @@ MetaChange =
 #### 5.7.4 快照引导
 
 - `HelloAck.requires_snapshot = true` 时，会话在拉增量前走快照；
-  `pull` 收到 `CursorTooOld` 时自动改走快照（同一约束）。
+  `pull` 收到 `CursorTooOld` 或 `SnapshotRequired` 时自动改走快照（同一约束；D112/0.1.130
+  补齐后者）。**游标超前场景**（服务端换 `--store`/重建后旧客户端 `since > cursor`，服务端返回
+  `SnapshotRequired`）在应用快照后要把 `last_ack_cursor` 与 `server_cursor` 对齐到快照游标，
+  否则单调递增的游标会让下一轮 `pull` 再次被 `SnapshotRequired` 拒绝、反复拉快照。
+  仅此恢复路径允许游标回退，普通增量 ack 仍保持单调推进（防御乱序应答）。
 - **自动 apply 的前提**：本地 `outbox` 为空（无未确认出站批次，也就没有本地未同步改动）。
   否则返回 `SnapshotNeedsConfirmation { pending_batches }`，交由用户确认“合并/覆盖/
   新建本地副本”策略（对齐 §5.6 待确认项），不静默丢弃本地改动。
@@ -690,11 +694,18 @@ MetaChange =
    - **键与值**：`SyncWritebacks = Arc<Mutex<BTreeMap<String, Vec<u8>>>>`（`std::sync::Mutex`，
      与 `main.rs` 既有用法一致）。键是同步 `DocId`（工作区相对路径，由 `doc_id_for_path`
      按与引擎相同的规则计算），值是本轮 `provider.write()` 实际写入的 UTF-8 字节。
-   - **生命周期**：每轮 `SyncCommand::SyncNow` 成功拿到 `LocalSyncOutcome` 后**先 `clear`
-     再写入**全部 `LocalWriteAction::Write { doc_id, bytes }`，避免上一轮的旧条目误伤后续
-     外部修改；`Remove` 忽略（远端删除仍按 D92 冲突横幅处理，不自动重载）。锁竞争失败
-     时静默跳过，不 panic、不阻断同步。主线程分类 `Reload` 后按 DocId `remove` 条目，
-     **无论是否命中都消费**，不留残值。
+   - **生命周期（D110 / 0.1.129 原始；D114 / 0.1.131 修正时序）**：原 D110 为每轮
+     `SyncCommand::SyncNow` 拿到 `LocalSyncOutcome` 后**先 `clear` 再写入**全部
+     `LocalWriteAction::Write { doc_id, bytes }`；这存在竞争——watcher（20ms）常抢在
+     SyncReply（50ms）之前到达，且每轮 `clear` 会误删上一轮尚未被消费的登记。**D114
+     改为写盘当时登记**：`mazha-sync-local` 新增 additive
+     `sync_once_with_write_hook(transport, hook)`，在每条 `provider.write()` 成功、
+     `persist()`/方法返回前立即以实际 `(DocId, bytes)` 回调；桌面 `SyncNow` 的 hook 内
+     调 `record_sync_writeback` **按 DocId 覆盖**（不再整表 `clear`），保证 watcher 早到
+     也能命中。远端 `Remove` 无写盘字节，同步完成时由 `forget_removed_writebacks` 只清
+     同 DocId 旧条目，其余在途条目不动。主线程分类 `Reload` 后仍按 DocId `remove` 条目、
+     **无论是否命中都消费**。原 `sync_once` 委托空 hook、公开签名/返回值零改动；锁竞争
+     失败静默跳过，不 panic、不阻断同步；删除/写失败不回调。
    - **命中条件**：`classify_watch_event` 的结果必须是 `WatchAction::Reload { target, path,
      text }`，且磁盘文本 `text.as_bytes()` 与登记字节**逐字节完全相等**；字节校验防止
      旧登记条目把真正的外部修改误判为远端写回。
@@ -751,7 +762,7 @@ MetaChange =
 
 ---
 
-### 5.12 S5b 第二批本批契约：墓碑 GC / 快照压缩 / 已确认状态持久化（D105/D106/D107 / 0.1.127）
+### 5.12 S5b 第二批契约：墓碑 GC / 快照压缩 / 已确认状态持久化（D105/D106/D107 / 0.1.127）
 
 > 本批只做三项：**墓碑 GC（D105）**、**快照压缩（D106，见 §5.8.5）**、
 > **已确认状态持久化（D107）**。WebSocket 订阅与平台安全存储由第三批处理，桌面 UI
@@ -847,12 +858,19 @@ MetaChange =
 - `mazha-sync-server` 增加 `GET /sync/v0/subscribe`，`handle_request` 的**四个 POST 分支
   与状态码映射零改动**；`serve` 在读取 body 之前拦截 `GET` + 该路径，交给
   `serve_subscription`：纯函数 `subscribe_handshake` 校验 → `WorkspaceId` 校验 →
-  `SyncService::subscribe`（复用既有 `TokenAuth` 工作区授权）→ 101 升级 → 阻塞推帧。
+  `SyncService::subscribe`（复用既有 `TokenAuth` 工作区授权）→ 101 升级 → 独立线程推帧
+  （D111/0.1.130：`serve` 唯一请求循环不再被长连接独占）。
 - 新增 `SubscriptionHub`（工作区 → 订阅者 mpsc 通道）与 `ActiveSubscription`：
   `SyncService::push` **成功提交后**才 `publish` 一条 `WorkspaceChanged`；只发给同工作区
   且仍在线的订阅者，断线通道顺手摘除；`Drop` 即注销。发布失败不影响 push 结果与游标。
 - 服务端只发事件文本帧与空闲 15s 的空 Ping 探测，**不读取客户端帧**；不替客户端决定
   合并/覆盖，不写本地文件，不推进游标/去重表/日志。四路由的持久化与语义完全不变。
+- **D111/0.1.130 并发约束**：101 已写回后，把 `SubscriptionSession`（事件 `Receiver` 与
+  `ActiveSubscription` 生命周期句柄）连同升级得到的 `TcpStream` 一起 move 进命名线程运行
+  `serve_ws_events`，`serve` 主循环立刻继续接下一个请求；线程退出（写失败/通道断开）时
+  `ActiveSubscription::drop` 幂等注销。线程创建失败只打印诊断并让会话/连接 Drop 清理，
+  不再回 400（101 已发出）；握手失败仍走原 400 文案。订阅发布条件、事件内容、空闲 Ping
+  与不读客户端帧等语义零改动。
 
 #### 5.13.3 桌面订阅线程（D108）
 
@@ -863,9 +881,16 @@ MetaChange =
 - `SyncReply` additive 增加 `RemoteChanged { workspaces, doc_ids, cursor_hint }` 与
   `SubscriptionFailed(String)`。主线程收到 `RemoteChanged` **只触发一次非破坏性
   `SyncNow`**：绝不自动覆盖本地文本、不清 outbox、不自动解决冲突/快照确认。
-- 连接失败/断线只回传失败文案后退出订阅线程；周期同步线程独立存活并继续按
-  `recv_timeout(interval)` 重试，状态栏显示“订阅不可用（已回退周期同步）”。
-  `restart_sync` 与 `SyncHandle::drop` 都先置停止标志再回收线程，不留残留 socket。
+- 连接失败/断线回传失败文案；周期同步线程独立存活并继续按 `recv_timeout(interval)` 重试，
+  状态栏显示“订阅不可用（已回退周期同步）”。`restart_sync` 与 `SyncHandle::drop` 都先置
+  停止标志再回收线程，不留残留 socket。
+- **D114/0.1.131 断线重连**：订阅线程建连失败或读循环断线不再直接退出，而是进入带退避的
+  重连循环（1s→2s→4s→8s 上限，纯函数 `subscription_backoff`）；`InvalidUrl` 属配置错误
+  不重试、只上报一次后停止，IO/协议错误持续重试。一次连续故障只发一条
+  `SubscriptionFailed`（故障首次发生时上报，避免用户收不到回退提示），成功连上即把退避
+  与“已上报”标记归零。重连等待按 50ms 步长检查 `stop` 标志，尊重 `restart_sync`/`Drop`
+  停止语义。`SyncReply` 枚举与 `SyncTransport` 契约零改动；**已知限制**：重连成功后没有
+  单独“已恢复”回执，状态栏文案要等下一条 `RemoteChanged` 或 `restart_sync` 才更新（P2）。
 
 #### 5.13.4 平台安全 token 存储（D109）
 
@@ -1070,6 +1095,21 @@ pub trait SyncTransport {
   轻量 `SyncEvent`；断线订阅者自动摘除，`ActiveSubscription::drop` 幂等注销。
   服务端**不读取客户端帧**，空闲 15s 发空 Ping 探测；事件只提示“工作区有变更”，
   服务端不合并、不覆盖、不推进游标。
+- **D111/0.1.130**：升级完成即把推帧循环移入独立线程，主请求循环不再被任何 WS 长连接独占；
+  四个 POST 路由的可用性不随订阅连接数变化。线程生命周期与 `ActiveSubscription` 对齐，
+  断线/写失败自然注销；新增本地端口回归测试覆盖「订阅保持打开时并行 POST 仍能及时应答」。
+- **D115/0.1.131 资源边界**：① POST body 上限 `MAX_HTTP_BODY_BYTES = MAX_FRAME_BYTES`（8 MiB），
+  先按 `Content-Length` 预检（声明超限直接回 400、不读 body），再以 `take(limit+1)` 有界读取
+  兜底 chunked；超限回固定中文原因，绝不把半截 body 交给 wire/业务层，IO 读失败只记日志、
+  回不含内部细节的 400。② WS 并发上限 `MAX_CONCURRENT_SUBSCRIPTIONS = 64`，原子计数
+  `SubscriptionLimiter` + RAII `SubscriptionPermit`（CAS 抢名额，超限回 503 固定中文原因、
+  不回显 token）；名额随会话 move 进事件线程，正常退出/`spawn` 失败/握手后续失败时 `Drop`
+  准确归还。③ 修复 D111 隐患：Rust 2024 精确字段捕获原先只把 `session.receiver` 移入闭包、
+  `_handle` 被留在函数里立即 Drop 导致订阅注销、事件线程随即退出——改为显式捕获整个
+  `session`；事件帧 Ping 分支补 `flush()`，否则带缓冲的 upgrade 流发现不了断线、名额无法释放。
+  ④ `serve`/`run_server` 与四 POST 路由零改动；本地端口测试覆盖超限 POST 后服务继续、
+  达上限 WS 回 503 且响应不含 token、释放后可再升级。⑤ **残留**：tiny_http 0.12 不暴露单请求
+  读超时，慢/半截 body 仍可占用循环，由反代 `client_body_timeout`/`proxy_read_timeout` 缓解。
 
 ---
 
@@ -1329,11 +1369,18 @@ mazha-sync-server（第 5 路由）        platforms/desktop（订阅线程 + to
   快照 `Merge` 必须保留 outbox。
 - **桌面纯函数**：横幅 choices 文案、破坏性二次确认文案、`ResolveOutcome` 回写后
   状态刷新；既有 D102 横幅测试（重试同步、非破坏性）继续成立。
-- **桌面接线（D110 / 0.1.129，S-08 补遗）**：登记表多 `Write` 记录、`Remove` 忽略、新一轮
-  `clear` 旧条目、多 DocId 共存；`RemotePatch` + `Cursor` 的插入/删除偏移重映射（含
-  CJK/emoji 不切坏字符与 anchor 同步映射、IME `marked` 清空）；本地编辑后远端 patch
-  保留可撤销历史；登记字节与磁盘文本不一致时分类仍走原 D92 `Reload`，不触发增量路径。
-  命中路径不得改 `classify_watch_event`/`reload_watch_tab`/D92 横幅与 `SyncReply` 语义。
+- **桌面接线（D110 / 0.1.129，S-08 补遗；D114 / 0.1.131 修正登记时序）**：登记表按 DocId
+  覆盖、写盘当时登记、`Remove` 只清同 DocId 旧条目、不再每轮整表 `clear`；写盘回调在
+  `persist()`/返回前触发且字节一致，传输失败无写盘时不回调；未消费条目保留、消费后不残留；
+  `RemotePatch` + `Cursor` 的插入/删除偏移重映射（含 CJK/emoji 不切坏字符与 anchor 同步
+  映射、IME `marked` 清空）；本地编辑并保存（标签干净、undo 历史仍在）后远端 patch 保留
+  可撤销历史；登记字节与磁盘文本不一致时分类仍走原 D92 `Reload`，不触发增量路径。命中
+  路径不得改 `classify_watch_event`/`reload_watch_tab`/D92 横幅与 `SyncReply` 语义。
+- **破坏性二次确认（D113 / 0.1.131）**：同状态周期 `Status` 不清除待确认选择，用户跨一个
+  30s 同步周期后再点第二次确认仍生效；`needs_confirmation` 翻转、冲突集合/目标文档变化、
+  横幅消失或引擎重建时清除；显式取消无条件清除；破坏性选择始终需要两次点击，绝不自动执行。
+- **订阅重连（D114 / 0.1.131）**：退避序列 1→2→4→8s 封顶、配置错误不重试、IO/协议错误
+  重试、`stop` 标志置位立即退出等待；一次连续故障只上报一次。
 - **门禁**：根 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
   `cargo test --workspace` 全绿；桌面 `cargo fmt --check`、`cargo clippy -- -D warnings`、
   `cargo test`、`cargo build` 全绿；测试计数变化记入 `HANDOFF.md`。
@@ -1499,12 +1546,17 @@ mazha-sync-server（第 5 路由）        platforms/desktop（订阅线程 + to
 | 删除墓碑语义不清 | 文档复活或静默丢数据 | 先定 S-02/S-03，再写实现。 |
 | DocId 使用路径导致重命名复杂 | 历史断裂、重复文档 | MVP 明确“删旧建新”；保留未来 UUID 迁移口。 |
 | Document 整体重建 | 丢 undo/选区，编辑体验差 | MVP 明示限制；D103 已给增量 patch，桌面接线 D110（0.1.129）使命中写回时真正保留 undo/选区，未命中仍按 D92 重载。 |
-| watcher 与同步写盘回环 | 重复更新、性能抖动、假冲突 | 统一变更来源与回声抑制；D110 的登记字节校验只放行本轮同步写回，旧条目一律消费丢弃，外部修改零改动。 |
+| watcher 与同步写盘回环 | 重复更新、性能抖动、假冲突 | 统一变更来源与回声抑制；D110 的登记字节校验只放行本轮同步写回；D114 把登记前移到写盘当时并按 DocId 覆盖/消费删除，不再每轮整表 `clear`，避免 watcher 抢先到达时漏命中，外部修改零改动。 |
 | 服务端过早产品化 | 范围膨胀 | MVP 只做带持久化中继。 |
 | 安全边界不清 | 数据泄露或越权 | TLS + 工作区授权 + 最小日志作为上线门槛。 |
 | GC/快照压缩误删可恢复数据 | 旧冲突副本丢失或压缩帧被当增量重放 | D105 全设备确认才转储归档并保留墓碑；D106 压缩帧只走快照引导，普通 pull 零改动。 |
 | 订阅事件被误当成合并指令 | 远端提示直接覆盖本地文本/清 outbox | D108 事件只含工作区/文档 ID 与游标提示，桌面只发非破坏性 `SyncNow`；冲突/快照仍需用户显式选择。 |
 | token 写入明文文件或被静默覆盖 | 凭据泄露/旧令牌丢失 | D109 只用平台密钥链（macOS）或 env 回退，`settings.json`/日志/命令行不含 token；覆盖已有 token 必须二次确认，写成功才提示已存入系统密钥链。 |
+| WS 订阅独占服务端唯一请求循环 | 一端订阅后其它端 POST 全部排队，E1–E3 无法判定 | D111 在 101 升级完成后把推帧循环移入独立线程，主循环立即继续；本地端口回归测试锁定「订阅保持打开时 POST 及时应答」。 |
+| `SnapshotRequired` 不回退或反复回退 | 换 `--store` 后旧客户端永久失败，或每轮重复拉快照 | D112 让 `pull` 把 `SnapshotRequired` 与 `CursorTooOld` 同等走快照回退，outbox 非空仍需用户确认；游标超前时以快照游标重新对齐，普通增量仍单调。 |
+| 破坏性二次确认被周期 `Status` 清除 | 用户读完确认文案后第二次点击退化为第一次，E4/E5 二次确认永远完不成 | D113 用 `should_clear_sync_pending` 纯函数按横幅材料变化判定，周期 `Status` 保留 pending，材料变化/显式取消才清除；破坏性选择始终两次点击。 |
+| 远端写回登记晚于 watcher / 订阅断线不恢复 | 写回被误判为外部修改弹冲突横幅（E7 失败）；服务端重启后 B 端订阅永久不可用（E3 受影响） | D114 把登记前移到 `provider.write()` 成功后（写盘 hook）、按 DocId 覆盖/消费删除；订阅加 1→2→4→8s 退避重连、配置错误不重试、`stop` 标志及时退出。 |
+| POST 超长/半截 body、WS 订阅无上限 | 慢客户端独占唯一请求循环或反复重连累积线程/订阅，全局同步卡死或资源耗尽 | D115 加 8 MiB body 上限（`Content-Length` 预检 + 有界读取）、WS 并发上限 64（RAII 名额、超限 503）；修复 D111 精确字段捕获使 `_handle` 提前 Drop 的隐患与 Ping 未 flush 导致断线无法回收。读超时受 tiny_http 0.12 限制未实现，由反代缓解。 |
 
 ---
 
@@ -1540,3 +1592,12 @@ mazha-sync-server（第 5 路由）        platforms/desktop（订阅线程 + to
 - **S5b 补遗回填（0.1.129，D110）**：本文 §5.11.1（桌面接线条款）/§11.5（验收）/
   §12 S-08/§13 S5b 第一批/§14 风险与顶部关联行注明 D110；`SPEC.md` §14 新增 D110、
   §15 记 0.1.129；`HANDOFF.md` 同步版本/测试数/下一步。D103 核心结论与 D95–D109 零改动。
+- **联调前 P0 修复回填（0.1.130，D111/D112）**：本文 §5.7.4（pull 的 `SnapshotRequired`
+  回退与游标对齐）/§5.13.2 与 §7.4.6（订阅推帧线程化）/§14 风险与顶部关联行注明
+  D111/D112；`SPEC.md` §14 新增 D111/D112、§15 记 0.1.130；`HANDOFF.md` 同步版本/
+  测试数/下一步 E1–E8 联调。D95–D110 原始结论零改动。
+- **联调前二次确认与写回时序修复回填（0.1.131，D113/D114）**：本文 §5.11.1（写盘 hook
+  登记时序）/§5.13.3（订阅退避重连）/§11.5（跨周期二次确认、写回时序与重连验收）/§14
+  风险与顶部关联行注明 D113/D114；`SPEC.md` §14 新增 D113/D114、§15 记 0.1.131；
+  `HANDOFF.md` 同步版本/测试数。D95–D112 原始结论零改动。
+- **联调前服务端韧性修复回填（0.1.131，D115）**：本文 §7.4.6（body 上限/WS 并发上限/精确字段捕获修复/Ping flush）与 §14 风险及顶部关联行注明 D115；`SPEC.md` §14 新增 D115、§15 记 0.1.131；`HANDOFF.md` 同步版本/测试数（根 821 / 桌面 155）。D95–D114 原始结论零改动。

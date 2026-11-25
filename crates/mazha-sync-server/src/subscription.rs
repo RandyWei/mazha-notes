@@ -12,8 +12,9 @@ use mazha_sync_ws::SyncEvent;
 
 /// 订阅总线：工作区 → 订阅者通道。
 ///
-/// 用 `BTreeMap` 让订阅 ID 有序、测试可预测；事件发送是非阻塞的 `try_send`，
-/// 慢订阅者不会被同步请求拖住（断线者直接摘除）。
+/// 用 `BTreeMap` 让订阅 ID 有序、测试可预测；`publish` 在总线 `Mutex` 内对
+/// `mpsc::Sender::send` 逐个投递。通道是无界的，因此 `send` 实际不会阻塞等待订阅者
+/// 消费，但会立即把 `SyncEvent` 排入队列；断线者由 `send` 的 Err 顺手摘除。
 #[derive(Debug, Default)]
 pub struct SubscriptionHub {
     /// 订阅 ID → (工作区, 事件发送端)。

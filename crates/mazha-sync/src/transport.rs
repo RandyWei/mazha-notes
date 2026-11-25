@@ -102,7 +102,8 @@ pub trait SyncTransport {
     /// 增量拉取：按 `since` 与状态向量取内容帧 + 元数据变更。
     ///
     /// # Errors
-    /// 游标过旧返回 `Server(CursorTooOld)`；断线与非法应答同上。
+    /// 游标过旧返回 `Server(CursorTooOld)`，游标超前/需重建状态返回
+    /// `Server(SnapshotRequired)`；断线与非法应答同上。
     fn pull(&mut self, req: PullRequest) -> Result<PullResponse, TransportError>;
 
     /// 幂等推送：按 `(workspace, device, batch_id)` 去重。

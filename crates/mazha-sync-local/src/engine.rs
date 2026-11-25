@@ -272,6 +272,23 @@ impl LocalSyncEngine {
         &mut self,
         transport: &mut dyn SyncTransport,
     ) -> Result<LocalSyncOutcome, LocalSyncError> {
+        // 原入口签名/返回值零改动：空 hook 保持既有流程，时序需求走带 hook 变体。
+        self.sync_once_with_write_hook(transport, |_, _| {})
+    }
+
+    /// 与 [`Self::sync_once`] 相同，但在每条远端变更**成功写盘后**立即回调 `hook`。
+    ///
+    /// 回调参数是实际写入的 `DocId` 与字节，发生在 `persist()` 与方法返回之前；
+    /// 调用方可据此在文件监听事件早于同步回执到达时仍识别出“引擎写盘”。
+    /// 删除动作不触发回调（没有可登记的写入字节），D92 冲突语义保持不变。
+    ///
+    /// # Errors
+    /// 同 [`Self::sync_once`]；hook 自身不返回错误，不能改变写盘/同步流程。
+    pub fn sync_once_with_write_hook(
+        &mut self,
+        transport: &mut dyn SyncTransport,
+        mut hook: impl FnMut(&DocId, &[u8]),
+    ) -> Result<LocalSyncOutcome, LocalSyncError> {
         let staged_local = self.drain_dirty()?;
         let before = self.roster_texts();
         let before_tombstones: BTreeSet<DocId> =
@@ -301,6 +318,9 @@ impl LocalSyncEngine {
                 LocalWriteAction::Write { doc_id, bytes } => {
                     let path = DocPath::new(doc_id.clone())?;
                     self.provider.write(&path, bytes)?;
+                    // 写盘成功后立刻登记：回调先于 persist/返回，watcher 抢在同步回执前
+                    // 到达时也能拿到真实写入字节；失败路径不回调，避免登记不存在的文件。
+                    hook(doc_id, bytes);
                     self.write_marks.insert(doc_id.clone(), Some(bytes.clone()));
                 }
                 LocalWriteAction::Remove { doc_id } => {
@@ -723,6 +743,69 @@ mod tests {
         }]);
         assert_eq!(engine_b.sync_once(&mut client_b).unwrap().staged_local, 0);
         assert!(server.borrow().batch_count() <= 1);
+    }
+
+    /// 写盘回调必须在 `sync_once` 返回前触发，且字节与写回动作严格一致。
+    #[test]
+    fn write_hook_reports_bytes_at_write_time() {
+        let dir_a = tempfile::TempDir::new().unwrap();
+        let dir_b = tempfile::TempDir::new().unwrap();
+        let storage_a = provider(dir_a.path());
+        let storage_b = provider(dir_b.path());
+        let server = Rc::new(RefCell::new(InMemorySyncServer::new()));
+        let (ws, dev_a) = ids("设备甲");
+        let dev_b = DeviceId::new("设备乙").unwrap();
+        let (mut client_a, mut client_b) =
+            FakeTransport::pair(&server, ws.clone(), dev_a.clone(), dev_b.clone());
+
+        let mut engine_a =
+            LocalSyncEngine::open(Arc::clone(&storage_a), ws.clone(), dev_a).unwrap();
+        write_md(storage_a.as_ref(), "钩子.md", "远端内容");
+        engine_a.handle_watch_events(&[WatchEvent::Created {
+            path: DocPath::new("钩子.md").unwrap(),
+        }]);
+        engine_a.sync_once(&mut client_a).unwrap();
+
+        let mut engine_b = LocalSyncEngine::open(Arc::clone(&storage_b), ws, dev_b).unwrap();
+        let seen: RefCell<Vec<(String, Vec<u8>)>> = RefCell::new(Vec::new());
+        let outcome = engine_b
+            .sync_once_with_write_hook(&mut client_b, |id, bytes| {
+                seen.borrow_mut()
+                    .push((id.as_str().to_owned(), bytes.to_vec()));
+            })
+            .unwrap();
+        let expected: Vec<(String, Vec<u8>)> = outcome
+            .writes
+            .iter()
+            .filter_map(|action| match action {
+                LocalWriteAction::Write { doc_id, bytes } => {
+                    Some((doc_id.as_str().to_owned(), bytes.clone()))
+                }
+                LocalWriteAction::Remove { .. } => None,
+            })
+            .collect();
+        assert_eq!(seen.into_inner(), expected);
+        assert_eq!(read_md(storage_b.as_ref(), "钩子.md"), "远端内容");
+    }
+
+    /// 传输失败、没有发生写盘时回调不得触发，避免登记不存在的内容。
+    #[test]
+    fn write_hook_is_silent_when_sync_fails_before_write() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = provider(dir.path());
+        let server = Rc::new(RefCell::new(InMemorySyncServer::new()));
+        let (ws, dev) = ids("设备甲");
+        let mut engine =
+            LocalSyncEngine::open(Arc::clone(&storage), ws.clone(), dev.clone()).unwrap();
+        let mut offline = transport(&server, &ws, &dev);
+        offline.set_connected(false);
+        let calls = RefCell::new(0);
+        assert!(
+            engine
+                .sync_once_with_write_hook(&mut offline, |_, _| *calls.borrow_mut() += 1)
+                .is_err()
+        );
+        assert_eq!(*calls.borrow(), 0);
     }
 
     #[test]

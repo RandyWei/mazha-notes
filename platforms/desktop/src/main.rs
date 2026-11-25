@@ -2836,6 +2836,66 @@ fn status_bar_hint_with_diagnostics(
     (text, alert)
 }
 
+/// 触发待确认态清除的事件来源（纯函数输入，不依赖 GPUI 上下文）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncPendingClearCause<'a> {
+    /// 同步线程回传新一轮状态：只比较横幅材料是否变化。
+    Status {
+        /// 上一次状态快照；引擎重建后为 `None`。
+        previous: Option<&'a LocalSyncStatus>,
+        /// 本轮状态快照。
+        current: &'a LocalSyncStatus,
+        /// 当前文档 ID，用于定位横幅目标。
+        current_doc_id: Option<&'a str>,
+    },
+    /// 用户点“取消”或解决命令已发出：无条件清除，不受状态刷新影响。
+    Explicit,
+}
+
+/// 纯函数：判断某事件是否应让 D104 的待确认选择失效。
+///
+/// 周期同步每隔几十秒回传一次 `Status`，多数只推进 `dirty_docs` / `last_cursor`，
+/// 横幅的种类、文案与目标文档都没变。若一律清掉 pending，用户读完确认文案后再点
+/// “确认执行”会退化成第一次点击，二次确认永远完不成（P0-1）。
+/// 因此这里只以 [`sync_banner`] 生成的横幅快照作为“材料”：种类、标题、明细与目标
+/// 文档任一变化才清除；脏文档与游标不参与判定。破坏性选择仍需两次点击，本函数
+/// 绝不代替用户发命令，也不自动执行任何解决动作。
+fn should_clear_sync_pending(
+    cause: SyncPendingClearCause<'_>,
+    pending_kind: Option<SyncBannerKind>,
+    pending_doc_id: Option<&str>,
+) -> bool {
+    // 显式取消/命令已发出与原逻辑一致：即使 pending 不存在也照常清一次（无副作用）。
+    if matches!(cause, SyncPendingClearCause::Explicit) {
+        return true;
+    }
+    let Some(kind) = pending_kind else {
+        // 没有待确认态时无需判定，避免无意义的界面刷新。
+        return false;
+    };
+    let SyncPendingClearCause::Status {
+        previous,
+        current,
+        current_doc_id,
+    } = cause
+    else {
+        unreachable!("显式取消分支已在上面返回");
+    };
+    // 上一次状态缺失说明引擎刚重建（restart_sync 已清空 sync_status），旧选择不可复用。
+    let Some(previous) = previous else {
+        return true;
+    };
+    // 横幅快照包含种类、冲突文档集合与当前文档标记；相同材料才算同一轮状态。
+    if sync_banner(previous, current_doc_id) != sync_banner(current, current_doc_id) {
+        return true;
+    }
+    match sync_banner(current, current_doc_id) {
+        // 横幅消失、种类切换或目标文档变化，都让已记录的“确认执行”失去指向。
+        Some(banner) => banner.kind != kind || banner.target_doc_id.as_deref() != pending_doc_id,
+        None => true,
+    }
+}
+
 /// 把 Markdown 渲染为所选格式的字节（D82；不含对话框/文件系统写入）。
 ///
 /// 保留旧签名供既有测试使用；D84 起内部委托给带资产的
@@ -6769,9 +6829,21 @@ impl DocView {
             match reply {
                 SyncReply::Phase(phase) => self.sync_phase = phase,
                 SyncReply::Status(status) => {
+                    // P0-1：先按上一轮状态判定横幅材料是否真变了，再覆盖状态快照。
+                    // 周期同步只推进游标/脏文档时保留 pending，用户才能完成二次确认。
+                    let current_doc_id = self.sync_current_doc_id();
+                    if should_clear_sync_pending(
+                        SyncPendingClearCause::Status {
+                            previous: self.sync_status.as_ref(),
+                            current: &status,
+                            current_doc_id: current_doc_id.as_deref(),
+                        },
+                        self.sync_pending_kind,
+                        self.sync_pending_doc_id.as_deref(),
+                    ) {
+                        self.clear_sync_pending();
+                    }
                     self.sync_status = Some(status);
-                    // 状态已变化，旧横幅的待确认选择必须失效，防止陈旧按钮误发命令。
-                    self.clear_sync_pending();
                 }
                 SyncReply::SetupFailed(reason) => {
                     self.sync_phase = SyncPhase::Failed { reason };
@@ -8253,7 +8325,14 @@ impl Render for DocView {
                             .rounded(px(3.))
                             .bg(palette.code_bg)
                             .on_click(cx.listener(|view, _ev, _window, cx| {
-                                view.clear_sync_pending();
+                                // 显式取消与周期 Status 不同：无条件清除待确认态。
+                                if should_clear_sync_pending(
+                                    SyncPendingClearCause::Explicit,
+                                    view.sync_pending_kind,
+                                    view.sync_pending_doc_id.as_deref(),
+                                ) {
+                                    view.clear_sync_pending();
+                                }
                                 cx.notify();
                             }))
                             .child("取消"),
@@ -12580,10 +12659,12 @@ mod tests {
         is_markdown_file, join_math_body, markdown_image_path, math_cache_key, math_hit_rect,
         math_inline_draw_geom, nearest_cell, oblique, pdf_base_dir, plan_imports,
         quote_block_wrap_width, render_chart_preview, render_chart_svg, render_export,
-        render_export_with_assets, render_math_preview, reveal_inline, status_bar_hint,
-        sync_write_path_for, table_arrow_step, table_entry_snap, to_gpui_runs, typewriter_scroll_y,
-        unique_import_path,
+        render_export_with_assets, render_math_preview, reveal_inline, should_clear_sync_pending,
+        status_bar_hint, sync_write_path_for, table_arrow_step, table_entry_snap, to_gpui_runs,
+        typewriter_scroll_y, unique_import_path,
     };
+    // P0-1：待确认态失效判定的纯函数与类型（不依赖 GPUI，可直接单测契约）。
+    use super::{SyncBannerKind, SyncPendingClearCause};
     // D92：外部文件变更的纯函数与类型（无 GPUI 依赖，可直接单测契约）。
     use super::{
         ExternalBannerAction, ExternalChange, ExternalChangeBanner, ExternalChangeKind,
@@ -12860,6 +12941,184 @@ mod tests {
         let (text, alert) = status_bar_hint(Some(&export), &sync_idle, Some(&conflict));
         assert!(text.contains("冲突 1"), "{text}");
         assert!(alert);
+    }
+
+    /// P0-1：周期 Status 只推进游标/脏文档时，横幅材料未变，待确认态必须保留。
+    #[test]
+    fn periodic_status_keeps_pending_confirmation() {
+        let conflict = LocalSyncStatus {
+            conflict_docs: vec!["笔记/冲突.md".into()],
+            dirty_docs: vec!["笔记/草稿.md".into()],
+            ..LocalSyncStatus::default()
+        };
+        // 模拟下一轮同步：游标前进、脏文档变化，但冲突横幅的种类/文案/目标都没变。
+        let mut periodic = conflict.clone();
+        periodic.last_cursor = periodic.last_cursor.next();
+        periodic.dirty_docs.push("笔记/新草稿.md".into());
+        assert!(!should_clear_sync_pending(
+            SyncPendingClearCause::Status {
+                previous: Some(&conflict),
+                current: &periodic,
+                current_doc_id: Some("笔记/冲突.md"),
+            },
+            Some(SyncBannerKind::Conflict),
+            Some("笔记/冲突.md"),
+        ));
+
+        // 快照确认横幅同理：周期状态不得让用户读完文案后的第二次点击失效。
+        let confirmation = LocalSyncStatus {
+            needs_confirmation: true,
+            ..LocalSyncStatus::default()
+        };
+        let mut periodic_confirmation = confirmation.clone();
+        periodic_confirmation.last_cursor = periodic_confirmation.last_cursor.next();
+        periodic_confirmation
+            .dirty_docs
+            .push("笔记/未推送.md".into());
+        assert!(!should_clear_sync_pending(
+            SyncPendingClearCause::Status {
+                previous: Some(&confirmation),
+                current: &periodic_confirmation,
+                current_doc_id: Some("笔记/当前.md"),
+            },
+            Some(SyncBannerKind::Confirmation),
+            Some("笔记/当前.md"),
+        ));
+    }
+
+    /// P0-1：需确认标志消失（或反向出现）时横幅材料变了，旧 pending 必须清除。
+    #[test]
+    fn status_clears_pending_when_confirmation_disappears() {
+        let previous = LocalSyncStatus {
+            needs_confirmation: true,
+            ..LocalSyncStatus::default()
+        };
+        let current = LocalSyncStatus::default();
+        assert!(should_clear_sync_pending(
+            SyncPendingClearCause::Status {
+                previous: Some(&previous),
+                current: &current,
+                current_doc_id: Some("a.md"),
+            },
+            Some(SyncBannerKind::Confirmation),
+            Some("a.md"),
+        ));
+
+        // 冲突待确认期间出现快照确认：横幅种类从 Conflict 切到 Confirmation。
+        let before = LocalSyncStatus {
+            conflict_docs: vec!["a.md".into()],
+            ..LocalSyncStatus::default()
+        };
+        let after = LocalSyncStatus {
+            needs_confirmation: true,
+            conflict_docs: vec!["a.md".into()],
+            ..LocalSyncStatus::default()
+        };
+        assert!(should_clear_sync_pending(
+            SyncPendingClearCause::Status {
+                previous: Some(&before),
+                current: &after,
+                current_doc_id: Some("a.md"),
+            },
+            Some(SyncBannerKind::Conflict),
+            Some("a.md"),
+        ));
+
+        // 引擎重建后没有上一轮状态（restart_sync 已清 sync_status），旧选择不可复用。
+        assert!(should_clear_sync_pending(
+            SyncPendingClearCause::Status {
+                previous: None,
+                current: &after,
+                current_doc_id: Some("a.md"),
+            },
+            Some(SyncBannerKind::Confirmation),
+            Some("a.md"),
+        ));
+    }
+
+    /// P0-1：冲突文档集合变化会让确认文案失效，必须重新点两次。
+    #[test]
+    fn status_clears_pending_when_conflict_set_changes() {
+        let previous = LocalSyncStatus {
+            conflict_docs: vec!["a.md".into()],
+            ..LocalSyncStatus::default()
+        };
+        let grown = LocalSyncStatus {
+            conflict_docs: vec!["a.md".into(), "b.md".into()],
+            ..LocalSyncStatus::default()
+        };
+        assert!(should_clear_sync_pending(
+            SyncPendingClearCause::Status {
+                previous: Some(&previous),
+                current: &grown,
+                current_doc_id: Some("a.md"),
+            },
+            Some(SyncBannerKind::Conflict),
+            Some("a.md"),
+        ));
+
+        // 原目标文档从冲突集合消失：目标变化同样必须清除。
+        let replaced = LocalSyncStatus {
+            conflict_docs: vec!["b.md".into()],
+            ..LocalSyncStatus::default()
+        };
+        assert!(should_clear_sync_pending(
+            SyncPendingClearCause::Status {
+                previous: Some(&previous),
+                current: &replaced,
+                current_doc_id: Some("a.md"),
+            },
+            Some(SyncBannerKind::Conflict),
+            Some("a.md"),
+        ));
+    }
+
+    /// P0-1：目标文档切换后，已记录的“确认执行”不能写到别处。
+    #[test]
+    fn status_clears_pending_when_target_doc_changes() {
+        let status = LocalSyncStatus {
+            conflict_docs: vec!["a.md".into(), "b.md".into()],
+            ..LocalSyncStatus::default()
+        };
+        assert!(should_clear_sync_pending(
+            SyncPendingClearCause::Status {
+                previous: Some(&status),
+                current: &status,
+                current_doc_id: Some("b.md"),
+            },
+            Some(SyncBannerKind::Conflict),
+            Some("a.md"),
+        ));
+    }
+
+    /// P0-1：显式取消不受周期状态判定影响，任何情况下仍清除（保持原语义）。
+    #[test]
+    fn explicit_cancel_always_clears_pending() {
+        let status = LocalSyncStatus {
+            conflict_docs: vec!["a.md".into()],
+            ..LocalSyncStatus::default()
+        };
+        // 同一材料下周期 Status 保留 pending，但取消按钮必须清除。
+        assert!(!should_clear_sync_pending(
+            SyncPendingClearCause::Status {
+                previous: Some(&status),
+                current: &status,
+                current_doc_id: Some("a.md"),
+            },
+            Some(SyncBannerKind::Conflict),
+            Some("a.md"),
+        ));
+        assert!(should_clear_sync_pending(
+            SyncPendingClearCause::Explicit,
+            Some(SyncBannerKind::Conflict),
+            Some("a.md"),
+        ));
+        // 显式清除是无条件入口，即便没有 pending 也返回 true（调用方照常清，行为不变）。
+        assert!(should_clear_sync_pending(
+            SyncPendingClearCause::Explicit,
+            None,
+            None,
+        ));
     }
 
     /// D104：解决结果的写回路径必须落在工作区根内，中文 DocId 原样保留。

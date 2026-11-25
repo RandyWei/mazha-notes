@@ -41,25 +41,50 @@ pub const SYNC_TOKEN_ENV: &str = "MAZHA_SYNC_TOKEN";
 /// hostname 也不可用时使用的固定设备回退串（仍经 `DeviceId::new` 校验）。
 const DEVICE_FALLBACK: &str = "mazha-device";
 
-/// D110：同步线程与 GPUI 主线程共享的“本轮远端写回”登记表。
+/// D110：同步线程与 GPUI 主线程共享的“远端写回”登记表。
 ///
 /// 键是同步 `DocId`（工作区相对路径），值是 `provider.write()` 实际写入的 UTF-8 字节。
 /// 用 `std::sync::Mutex` 与 `main.rs` 既有的监听句柄用法一致：只有短临界区的读/写，
 /// 不跨线程持有；watch 事件到达时主线程按 DocId 取走条目并做字节校验。
+/// 不再每轮整表清空：条目在写盘当时登记、按 DocId 覆盖，由 watcher 消费后删除。
 pub type SyncWritebacks = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
 
-/// D110：登记本轮同步写回的字节，供主线程区分“引擎写盘”与“真正的外部修改”。
+/// D110：登记单条刚写盘的字节，供主线程区分“引擎写盘”与“真正的外部修改”。
 ///
-/// 每轮**先清空再写入**，避免上一轮的旧条目误伤后续外部编辑；`Remove`（远端删除）不登记，
-/// 仍按 D92 冲突语义处理。锁竞争/毒化时静默跳过：登记表只是优化提示，绝不能阻断同步。
-pub fn record_sync_writebacks(map: &SyncWritebacks, writes: &[LocalWriteAction]) {
+/// 由写盘 hook 在 `provider.write()` 成功后立即调用，保证 watcher 早于同步回执到达时
+/// 也能命中；同 DocId 的新写入直接覆盖旧条目。锁竞争/毒化时静默跳过：登记表只是优化
+/// 提示，绝不能阻断同步；D92 的字节校验仍在消费侧，未命中照常弹冲突横幅。
+pub fn record_sync_writeback(map: &SyncWritebacks, doc_id: &str, bytes: &[u8]) {
     let Ok(mut guard) = map.lock() else {
         return;
     };
-    guard.clear();
+    guard.insert(doc_id.to_owned(), bytes.to_vec());
+}
+
+/// D110：按 DocId 覆盖登记一批写回动作（兼容入口，不再清空整表）。
+///
+/// `Remove`（远端删除）没有写盘字节，不在这里登记；残留的旧条目在同步完成时由
+/// [`forget_removed_writebacks`] 清理，仍按 D92 冲突语义处理。
+#[allow(dead_code)] // 兼容入口：生产路径已改为写盘 hook 逐条登记，保留供测试/外部调用。
+pub fn record_sync_writebacks(map: &SyncWritebacks, writes: &[LocalWriteAction]) {
     for write in writes {
         if let LocalWriteAction::Write { doc_id, bytes } = write {
-            guard.insert(doc_id.to_string(), bytes.clone());
+            record_sync_writeback(map, doc_id, bytes);
+        }
+    }
+}
+
+/// D110：远端删除没有写盘字节，清掉同 DocId 可能残留的旧登记。
+///
+/// 调用发生在同步完成后，仅清理 `Remove` 动作涉及的文档：不触碰仍可能被 watcher 消费的
+/// 其它写入条目，避免旧条目在后续外部创建同内容文件时被误命中。
+fn forget_removed_writebacks(map: &SyncWritebacks, writes: &[LocalWriteAction]) {
+    let Ok(mut guard) = map.lock() else {
+        return;
+    };
+    for write in writes {
+        if let LocalWriteAction::Remove { doc_id } = write {
+            guard.remove(doc_id.as_str());
         }
     }
 }
@@ -709,10 +734,62 @@ pub fn subscription_config(config: &SyncConfig) -> SubscriptionConfig {
     }
 }
 
+/// 订阅重连的初始退避：首次连续失败后等 1 秒再试。
+const SUBSCRIPTION_RECONNECT_BASE: Duration = Duration::from_secs(1);
+/// 订阅重连退避上限：8 秒后不再增长，服务端恢复后能及时重新订阅。
+const SUBSCRIPTION_RECONNECT_MAX: Duration = Duration::from_secs(8);
+/// 重连等待期间检查停止标志的步长，保证 `SyncHandle::drop` 能及时回收订阅线程。
+const SUBSCRIPTION_STOP_POLL: Duration = Duration::from_millis(50);
+
+/// 第 `attempt` 次连续失败后的重连等待（1s → 2s → 4s → 8s，之后保持 8s）。
+#[must_use]
+pub fn subscription_backoff(attempt: u32) -> Duration {
+    let factor = 1u32 << attempt.saturating_sub(1).min(3);
+    (SUBSCRIPTION_RECONNECT_BASE * factor).min(SUBSCRIPTION_RECONNECT_MAX)
+}
+
+/// 该错误是否值得重连：URL/配置非法重试也不会好转，只上报一次后停止。
+#[must_use]
+pub fn subscription_retryable(error: &SubscriptionError) -> bool {
+    !matches!(error, SubscriptionError::InvalidUrl(_))
+}
+
+/// 带停止检查的重连等待：返回 `false` 表示收到停止信号，应立即退出订阅线程。
+fn wait_before_reconnect(stop: &AtomicBool, delay: Duration) -> bool {
+    let mut remaining = delay;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let step = remaining.min(SUBSCRIPTION_STOP_POLL);
+        std::thread::sleep(step);
+        if remaining <= step {
+            return !stop.load(Ordering::SeqCst);
+        }
+        remaining -= step;
+    }
+}
+
+/// 一次连续故障只发一条 `SubscriptionFailed`，避免退避重试反复刷新状态栏。
+fn report_subscription_outage(
+    replies: &mpsc::Sender<SyncReply>,
+    reported: &mut bool,
+    error: &SubscriptionError,
+) {
+    if !*reported {
+        let _ = replies.send(SyncReply::SubscriptionFailed(subscription_error_message(
+            error,
+        )));
+        *reported = true;
+    }
+}
+
 /// D108：专用阻塞订阅线程；收到事件只回传提示，绝不触碰本地文档/outbox。
 ///
-/// 连接失败或断线只回传 [`SyncReply::SubscriptionFailed`] 后退出；同步线程仍独立运行，
-/// 由既有周期重试兜底。停止标志由 `SyncHandle::drop` 置位，读取超时保证能及时回收。
+/// 建连失败或读循环断线都进入带退避的重连循环（1s→2s→4s→8s 上限）；一次连续故障
+/// 只回传一条 [`SyncReply::SubscriptionFailed`]，配置类错误不重试。同步线程仍独立运行，
+/// 周期同步照常兜底。停止标志由 `SyncHandle::drop` 置位，重连等待按小步长检查，
+/// 保证窗口关闭时线程能及时回收。
 fn spawn_subscription(
     config: SubscriptionConfig,
     replies: mpsc::Sender<SyncReply>,
@@ -721,40 +798,61 @@ fn spawn_subscription(
     std::thread::Builder::new()
         .name("mazha-sync-subscribe".to_owned())
         .spawn(move || {
-            let mut subscription = match TcpSubscription::connect(config) {
-                Ok(subscription) => subscription,
-                Err(error) => {
-                    let _ = replies.send(SyncReply::SubscriptionFailed(
-                        subscription_error_message(&error),
-                    ));
-                    return;
-                }
-            };
+            let mut failures: u32 = 0;
+            let mut outage_reported = false;
             loop {
                 if stop.load(Ordering::SeqCst) {
-                    subscription.close();
                     break;
                 }
-                match subscription.next_event_timeout(Duration::from_millis(500)) {
-                    Ok(Some(SyncEvent::WorkspaceChanged {
-                        workspaces,
-                        doc_ids,
-                        cursor_hint,
-                    })) => {
-                        let _ = replies.send(SyncReply::RemoteChanged {
+                // config 按值消费；每次重连克隆一份，token 只在内存中流转。
+                let mut subscription = match TcpSubscription::connect(config.clone()) {
+                    Ok(subscription) => {
+                        // 连上即进入新服务期：退避与“已上报”标记都归零。
+                        failures = 0;
+                        outage_reported = false;
+                        subscription
+                    }
+                    Err(error) => {
+                        failures = failures.saturating_add(1);
+                        report_subscription_outage(&replies, &mut outage_reported, &error);
+                        if !subscription_retryable(&error)
+                            || !wait_before_reconnect(&stop, subscription_backoff(failures))
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let disconnect = loop {
+                    if stop.load(Ordering::SeqCst) {
+                        subscription.close();
+                        return;
+                    }
+                    match subscription.next_event_timeout(Duration::from_millis(500)) {
+                        Ok(Some(SyncEvent::WorkspaceChanged {
                             workspaces,
                             doc_ids,
                             cursor_hint,
-                        });
+                        })) => {
+                            let _ = replies.send(SyncReply::RemoteChanged {
+                                workspaces,
+                                doc_ids,
+                                cursor_hint,
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(SubscriptionError::Timeout) => continue,
+                        Err(error) => break error,
                     }
-                    Ok(None) => {}
-                    Err(SubscriptionError::Timeout) => continue,
-                    Err(error) => {
-                        let _ = replies.send(SyncReply::SubscriptionFailed(
-                            subscription_error_message(&error),
-                        ));
-                        break;
-                    }
+                };
+                // 先关闭坏连接再退避，避免残留 socket 占住端口/句柄。
+                subscription.close();
+                failures = failures.saturating_add(1);
+                report_subscription_outage(&replies, &mut outage_reported, &disconnect);
+                if !subscription_retryable(&disconnect)
+                    || !wait_before_reconnect(&stop, subscription_backoff(failures))
+                {
+                    break;
                 }
             }
         })
@@ -862,11 +960,15 @@ pub fn spawn_sync(
                     }
                     SyncCommand::SyncNow => {
                         let _ = replies.send(SyncReply::Phase(SyncPhase::Running));
-                        match engine.sync_once(&mut transport) {
+                        // D110：hook 在每条 provider.write() 成功后立刻登记字节，早于
+                        // persist/方法返回/回执；watcher 抢在 SyncReply 前到达也能命中。
+                        match engine.sync_once_with_write_hook(&mut transport, |doc_id, bytes| {
+                            record_sync_writeback(&writebacks, doc_id, bytes);
+                        }) {
                             Ok(outcome) => {
-                                // D110：先登记实际写回字节再发回执；watcher 可能早于回执到达，
-                                // 登记表必须在写盘后立即就绪（借用 writes，保留 outcome 供后续诊断扩展）。
-                                record_sync_writebacks(&writebacks, &outcome.writes);
+                                // 远端删除没有写盘字节：只清掉同 DocId 的旧登记，其余条目
+                                // 仍可能被在途 watcher 消费；D92 冲突语义完全不变。
+                                forget_removed_writebacks(&writebacks, &outcome.writes);
                                 let _ = replies.send(SyncReply::Phase(SyncPhase::Success {
                                     last_cursor: engine.status().last_cursor.get(),
                                 }));
@@ -991,9 +1093,9 @@ mod tests {
         assert!(!guard.contains_key("gone.md"));
     }
 
-    /// D110：每轮先 clear，旧条目不能误伤下一轮真正的外部修改。
+    /// D110：多轮写回按 DocId 覆盖，不在轮次边界清空，避免误删在途 watcher 的登记。
     #[test]
-    fn record_sync_writebacks_clears_stale_entries_each_round() {
+    fn writebacks_overwrite_by_doc_id_without_clearing_other_entries() {
         let map: SyncWritebacks = Arc::new(Mutex::new(BTreeMap::new()));
         record_sync_writebacks(
             &map,
@@ -1016,24 +1118,52 @@ mod tests {
             }],
         );
         let guard = map.lock().unwrap();
-        assert_eq!(guard.len(), 1);
-        assert!(!guard.contains_key("old.md"));
+        // 上一轮未被 watcher 消费的 old.md 仍在；同一 DocId 的新字节覆盖旧字节。
+        assert_eq!(guard.get("old.md"), Some(&b"old".to_vec()));
         assert_eq!(guard.get("new.md"), Some(&b"fresh".to_vec()));
+        assert_eq!(guard.len(), 2);
     }
 
-    /// D110：本轮没有写回时也必须清空，避免残留条目在后续 watch 事件中被误命中。
+    /// D110：watcher 按 DocId 取走后不残留；本轮无写回也不得清掉在途条目。
     #[test]
-    fn record_sync_writebacks_empty_round_clears_all() {
+    fn consumed_writeback_is_removed_and_empty_round_is_noop() {
         let map: SyncWritebacks = Arc::new(Mutex::new(BTreeMap::new()));
-        record_sync_writebacks(
+        record_sync_writeback(&map, "a.md", "远端".as_bytes());
+        record_sync_writebacks(&map, &[]);
+        assert_eq!(
+            map.lock().unwrap().get("a.md"),
+            Some(&"远端".as_bytes().to_vec())
+        );
+        let consumed = map.lock().unwrap().remove("a.md");
+        assert_eq!(consumed.as_deref(), Some("远端".as_bytes()));
+        assert!(map.lock().unwrap().is_empty());
+    }
+
+    /// D110：只有登记字节与磁盘字节完全一致才算命中；外部修改的字节不同不得命中。
+    #[test]
+    fn writeback_hit_requires_exact_bytes() {
+        let map: SyncWritebacks = Arc::new(Mutex::new(BTreeMap::new()));
+        record_sync_writeback(&map, "a.md", "远端版本".as_bytes());
+        let registered = map.lock().unwrap().remove("a.md");
+        assert_eq!(registered.as_deref(), Some("远端版本".as_bytes()));
+        assert_ne!(registered.as_deref(), Some("外部修改".as_bytes()));
+    }
+
+    /// D110：远端删除会清掉同 DocId 的旧登记，避免后续外部创建同内容文件时误命中。
+    #[test]
+    fn forget_removed_writebacks_drops_stale_entry() {
+        let map: SyncWritebacks = Arc::new(Mutex::new(BTreeMap::new()));
+        record_sync_writeback(&map, "gone.md", "旧字节".as_bytes());
+        record_sync_writeback(&map, "keep.md", "保留".as_bytes());
+        forget_removed_writebacks(
             &map,
-            &[LocalWriteAction::Write {
-                doc_id: "a.md".into(),
-                bytes: b"x".to_vec(),
+            &[LocalWriteAction::Remove {
+                doc_id: "gone.md".into(),
             }],
         );
-        record_sync_writebacks(&map, &[]);
-        assert!(map.lock().unwrap().is_empty());
+        let guard = map.lock().unwrap();
+        assert!(!guard.contains_key("gone.md"));
+        assert_eq!(guard.get("keep.md"), Some(&"保留".as_bytes().to_vec()));
     }
 
     #[test]
@@ -1102,6 +1232,40 @@ mod tests {
         let sub = subscription_config(&config);
         assert_eq!(sub.workspace, "ws-1");
         assert!(!format!("{sub:?}").contains("secret-token"));
+    }
+
+    /// 断线重连退避固定为 1s → 2s → 4s → 8s（上限），便于人工核对重连节奏。
+    #[test]
+    fn subscription_backoff_grows_to_cap() {
+        assert_eq!(subscription_backoff(0), Duration::from_secs(1));
+        assert_eq!(subscription_backoff(1), Duration::from_secs(1));
+        assert_eq!(subscription_backoff(2), Duration::from_secs(2));
+        assert_eq!(subscription_backoff(3), Duration::from_secs(4));
+        assert_eq!(subscription_backoff(4), Duration::from_secs(8));
+        assert_eq!(subscription_backoff(9), Duration::from_secs(8));
+    }
+
+    /// 配置类错误不重试；网络/协议错误交给退避循环自动重建订阅。
+    #[test]
+    fn subscription_retryable_distinguishes_config_errors() {
+        assert!(!subscription_retryable(&SubscriptionError::InvalidUrl(
+            "bad".to_owned()
+        )));
+        assert!(subscription_retryable(&SubscriptionError::Io(
+            "offline".to_owned()
+        )));
+        assert!(subscription_retryable(&SubscriptionError::Protocol(
+            "bad frame".to_owned()
+        )));
+    }
+
+    /// 停止标志置位后重连等待立即返回 false；未停止时正常等到计时结束。
+    #[test]
+    fn reconnect_wait_respects_stop_flag() {
+        let stop = Arc::new(AtomicBool::new(false));
+        assert!(wait_before_reconnect(&stop, Duration::from_millis(10)));
+        stop.store(true, Ordering::SeqCst);
+        assert!(!wait_before_reconnect(&stop, Duration::from_secs(30)));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use mazha_crdt::{CrdtError, CrdtRoster, DocId, MetaChange, OpId};
 use crate::protocol::{
     BatchId, DeviceId, DocFrameMap, HelloPayload, HelloRequest, ProtocolError, PullPayload,
     PullRequest, PullResponse, PushPayload, PushRequest, SnapshotPayload, SyncCapability,
-    SyncCursor, SyncEnvelope, WorkspaceId,
+    SyncCursor, SyncEnvelope, SyncErrorCode, WorkspaceId,
 };
 use crate::transport::{SyncTransport, TransportError};
 
@@ -467,8 +467,8 @@ impl SyncSession {
 
     /// 增量拉取：应用内容帧 + 元数据变更（一次 `apply_updates_with_meta`），成功后推进游标。
     ///
-    /// 遇到 `CursorTooOld` 自动改走快照；若本地有未确认批次，快照会被拒绝并返回
-    /// `SnapshotNeedsConfirmation`，交由用户确认，绝不静默覆盖本地改动。
+    /// 遇到 `CursorTooOld`/`SnapshotRequired` 自动改走快照；若本地有未确认批次，
+    /// 快照会被拒绝并返回 `SnapshotNeedsConfirmation`，交由用户确认，绝不静默覆盖本地改动。
     ///
     /// # Errors
     /// 未握手、传输失败、快照需确认或下游数据非法时返回对应错误（游标原地不动）。
@@ -492,8 +492,17 @@ impl SyncSession {
         );
         let response: PullResponse = match transport.pull(request) {
             Ok(response) => response,
-            Err(error) if error.is_cursor_too_old() => {
-                let snapshot = self.apply_snapshot(transport)?;
+            Err(error)
+                if error.is_cursor_too_old()
+                    || error.code() == Some(SyncErrorCode::SnapshotRequired) =>
+            {
+                // 服务端在历史裁剪外还会用 SnapshotRequired 表示当前游标无法满足增量拉取
+                // （典型场景：服务端换 store/重建，客户端游标反而超前于服务端）。
+                // 两种错误的恢复动作相同：共用快照回退的 outbox 安全确认与错误传播，
+                // 但 SnapshotRequired 需要额外允许游标回退，否则回退后仍带着旧的高游标
+                // 拉取，下一轮又会被判定超前，陷入每轮重复拉快照的死循环。
+                let realign_ahead_cursor = error.code() == Some(SyncErrorCode::SnapshotRequired);
+                let snapshot = self.apply_snapshot_inner(transport, realign_ahead_cursor)?;
                 return Ok(PullOutcome {
                     cursor: snapshot.cursor,
                     applied: snapshot.applied,
@@ -594,17 +603,33 @@ impl SyncSession {
         })
     }
 
-    /// 应用全量快照并替换本地名册。
+    /// 应用全量快照并替换本地名册（D95/D111 的单调游标入口）。
     ///
     /// 仅当 outbox 为空（无未确认出站批次/本地未同步改动）时允许自动 apply；
     /// 否则返回 `SnapshotNeedsConfirmation`，由上层让用户选择合并/覆盖/新建副本。
     /// 快照在新 roster 上一次原子应用，失败时本地状态与游标不变。
+    /// 游标按 [`Self::advance_cursor`] 单调推进，快照游标较低时不回退。
     ///
     /// # Errors
     /// 本地有未确认批次、传输失败或快照数据非法时返回对应错误。
     pub fn apply_snapshot(
         &mut self,
         transport: &mut dyn SyncTransport,
+    ) -> Result<SnapshotOutcome, SyncSessionError> {
+        self.apply_snapshot_inner(transport, false)
+    }
+
+    /// 快照回退的统一实现：`realign_ahead_cursor` 决定低游标快照是否允许把游标拉回。
+    ///
+    /// 公开入口与 `CursorTooOld` 路径传 `false`，保持 D95–D111 单调语义；
+    /// 只有 `SnapshotRequired`（服务端明确判定本地游标超前）的恢复路径传 `true`。
+    ///
+    /// # Errors
+    /// 本地有未确认批次、传输失败或快照数据非法时返回对应错误，且不改动游标。
+    fn apply_snapshot_inner(
+        &mut self,
+        transport: &mut dyn SyncTransport,
+        realign_ahead_cursor: bool,
     ) -> Result<SnapshotOutcome, SyncSessionError> {
         if !self.outbox.is_empty() {
             return Err(SyncSessionError::SnapshotNeedsConfirmation {
@@ -623,11 +648,19 @@ impl SyncSession {
         let applied = fresh.apply_updates_with_meta(&snapshot.frames, &changes)?;
         self.roster = fresh;
         self.requires_snapshot = false;
-        self.advance_cursor(snapshot.cursor);
-        Ok(SnapshotOutcome {
-            cursor: self.last_ack_cursor,
-            applied,
-        })
+        // 只有服务端明确判定“本地游标超前”时才能回退：此时本地名册已被全量快照
+        // 替换，旧游标指向的增量历史在新服务端上并不存在，保留它会导致每轮 pull
+        // 都再次收到 SnapshotRequired。边界：其它快照入口（握手引导/CursorTooOld）
+        // 仍走单调 advance_cursor，防止乱序/过期快照把正常前进的游标倒推。
+        let cursor = if realign_ahead_cursor && snapshot.cursor < self.last_ack_cursor {
+            self.last_ack_cursor = snapshot.cursor;
+            self.server_cursor = snapshot.cursor;
+            snapshot.cursor
+        } else {
+            self.advance_cursor(snapshot.cursor);
+            self.last_ack_cursor
+        };
+        Ok(SnapshotOutcome { cursor, applied })
     }
 
     /// 单调推进游标：收到旧游标也不回退（防御乱序应答）。
@@ -646,7 +679,7 @@ mod tests {
     use super::*;
     use crate::fake::{FakeTransport, InMemorySyncServer};
     use crate::protocol::DocFrameMap;
-    use crate::protocol::{HelloAck, PushAck};
+    use crate::protocol::{HelloAck, PushAck, SyncErrorCode};
     use crate::transport::TransportError;
     use mazha_crdt::Tombstone;
     use std::cell::RefCell;
@@ -725,6 +758,33 @@ mod tests {
                 });
             }
             Ok(response)
+        }
+
+        fn push(&mut self, req: PushRequest) -> Result<PushAck, TransportError> {
+            self.inner.push(req)
+        }
+
+        fn snapshot(&mut self) -> Result<SnapshotPayload, TransportError> {
+            self.inner.snapshot()
+        }
+    }
+
+    /// 拉取错误注入包装：只在 pull 阶段返回指定服务端错误码，其余方法透传给假传输。
+    struct PullErrorTransport {
+        /// 真实传输。
+        inner: FakeTransport,
+        /// 注入的服务端错误码。
+        code: SyncErrorCode,
+    }
+
+    impl SyncTransport for PullErrorTransport {
+        fn hello(&mut self, req: HelloRequest) -> Result<HelloAck, TransportError> {
+            self.inner.hello(req)
+        }
+
+        fn pull(&mut self, _req: PullRequest) -> Result<PullResponse, TransportError> {
+            // 只伪造错误应答，快照仍读真实假服务端，才能断言回退后真正应用了全量状态。
+            Err(TransportError::server(self.code, "测试注入的拉取错误"))
         }
 
         fn push(&mut self, req: PushRequest) -> Result<PushAck, TransportError> {
@@ -931,6 +991,143 @@ mod tests {
         assert_eq!(client.last_ack_cursor(), SyncCursor::new(2));
         assert_eq!(client.pending_batches().len(), 1);
         assert_eq!(client.roster().get("a.md").unwrap().text(), "本地未同步");
+    }
+
+    #[test]
+    fn snapshot_required_from_pull_falls_back_to_snapshot_when_outbox_empty() {
+        let server = Rc::new(RefCell::new(InMemorySyncServer::new()));
+        server.borrow_mut().seed_text("a.md", "快照内容").unwrap();
+        server.borrow_mut().seed_text("b.md", "另一篇").unwrap();
+        let (ws, dev) = ids("设备甲");
+        let mut transport = PullErrorTransport {
+            inner: FakeTransport::new(&server, ws, dev),
+            code: SyncErrorCode::SnapshotRequired,
+        };
+        let mut client = session("设备甲");
+        client.handshake(&mut transport).unwrap();
+        // 客户端尚无本地改动，pull 被 SnapshotRequired 拒绝后应自动回退并应用全量状态。
+        assert!(client.pending_batches().is_empty());
+        let outcome = client.pull(&mut transport).unwrap();
+        assert!(outcome.via_snapshot);
+        assert_eq!(outcome.cursor, SyncCursor::new(2));
+        assert_eq!(outcome.applied, vec!["a.md", "b.md"]);
+        assert_eq!(outcome.meta_changes, 0);
+        assert_eq!(client.last_ack_cursor(), SyncCursor::new(2));
+        assert_eq!(client.roster().get("a.md").unwrap().text(), "快照内容");
+        assert_eq!(client.roster().get("b.md").unwrap().text(), "另一篇");
+    }
+
+    /// 服务端换 store 后客户端游标超前：快照回退必须把游标对齐到快照，否则死循环。
+    #[test]
+    fn snapshot_required_realigns_ahead_cursor_and_stops_repeated_snapshots() {
+        // 旧服务端演进到游标 3，客户端正常拉取后游标=3。
+        let old_server = Rc::new(RefCell::new(InMemorySyncServer::new()));
+        old_server
+            .borrow_mut()
+            .seed_text("旧一.md", "第一版")
+            .unwrap();
+        old_server
+            .borrow_mut()
+            .seed_text("旧二.md", "第二版")
+            .unwrap();
+        old_server
+            .borrow_mut()
+            .seed_text("旧三.md", "第三版")
+            .unwrap();
+        let (ws, dev) = ids("设备甲");
+        let mut old_transport = FakeTransport::new(&old_server, ws.clone(), dev.clone());
+        let mut client = session("设备甲");
+        client.handshake(&mut old_transport).unwrap();
+        client.pull(&mut old_transport).unwrap();
+        assert_eq!(client.last_ack_cursor(), SyncCursor::new(3));
+        assert_eq!(client.server_cursor(), SyncCursor::new(3));
+
+        // 服务端换 store：新服务端只有 1 个版本，对超前的 since 返回 SnapshotRequired。
+        let new_server = Rc::new(RefCell::new(InMemorySyncServer::new()));
+        new_server
+            .borrow_mut()
+            .seed_text("新服务端.md", "新快照")
+            .unwrap();
+        assert_eq!(new_server.borrow().cursor(), SyncCursor::new(1));
+        let mut injected = PullErrorTransport {
+            inner: FakeTransport::new(&new_server, ws.clone(), dev.clone()),
+            code: SyncErrorCode::SnapshotRequired,
+        };
+        let outcome = client.pull(&mut injected).unwrap();
+        assert!(outcome.via_snapshot);
+        assert_eq!(outcome.cursor, SyncCursor::new(1));
+        assert_eq!(client.last_ack_cursor(), SyncCursor::new(1));
+        assert_eq!(client.server_cursor(), SyncCursor::new(1));
+        // 名册已由新服务端快照整体替换，旧文档不再存在。
+        assert_eq!(outcome.applied, vec!["新服务端.md"]);
+        assert_eq!(client.roster().get("新服务端.md").unwrap().text(), "新快照");
+        for old in ["旧一.md", "旧二.md", "旧三.md"] {
+            assert!(
+                client.roster().get(old).is_err(),
+                "{old} 不应残留在快照名册中"
+            );
+        }
+
+        // 不带错误注入的普通 transport 再拉一次：游标已对齐，不再重复走快照。
+        let mut plain = FakeTransport::new(&new_server, ws, dev);
+        let next = client.pull(&mut plain).unwrap();
+        assert!(!next.via_snapshot);
+        assert_eq!(next.cursor, SyncCursor::new(1));
+        assert_eq!(client.last_ack_cursor(), SyncCursor::new(1));
+    }
+
+    #[test]
+    fn snapshot_required_from_pull_is_blocked_when_outbox_has_pending_batches() {
+        let server = Rc::new(RefCell::new(InMemorySyncServer::new()));
+        server
+            .borrow_mut()
+            .seed_text("远端.md", "服务端快照")
+            .unwrap();
+        let (ws, dev) = ids("设备甲");
+        let mut transport = PullErrorTransport {
+            inner: FakeTransport::new(&server, ws, dev),
+            code: SyncErrorCode::SnapshotRequired,
+        };
+        let mut client = session("设备甲");
+        client.handshake(&mut transport).unwrap();
+        client.stage_text("本地.md", "本地未同步").unwrap();
+        assert_eq!(client.pending_batches().len(), 1);
+
+        let error = client.pull(&mut transport).unwrap_err();
+        assert!(matches!(
+            error,
+            SyncSessionError::SnapshotNeedsConfirmation { pending_batches: 1 }
+        ));
+        assert!(error.needs_confirmation());
+        // 未确认前不得替换名册或推进游标，本地改动与 outbox 原样保留。
+        assert_eq!(client.last_ack_cursor(), SyncCursor::new(0));
+        assert_eq!(client.pending_batches().len(), 1);
+        assert_eq!(client.roster().get("本地.md").unwrap().text(), "本地未同步");
+        assert!(client.roster().get("远端.md").is_err());
+    }
+
+    #[test]
+    fn pull_propagates_non_snapshot_server_error_unchanged() {
+        let server = Rc::new(RefCell::new(InMemorySyncServer::new()));
+        server.borrow_mut().seed_text("a.md", "原文").unwrap();
+        let (ws, dev) = ids("设备甲");
+        let mut transport = PullErrorTransport {
+            inner: FakeTransport::new(&server, ws, dev),
+            code: SyncErrorCode::BadFrame,
+        };
+        let mut client = session("设备甲");
+        client.handshake(&mut transport).unwrap();
+
+        // 非快照类错误码必须原样上抛，不得误触发回退。
+        let error = client.pull(&mut transport).unwrap_err();
+        assert!(matches!(
+            error,
+            SyncSessionError::Transport(TransportError::Server {
+                code: SyncErrorCode::BadFrame,
+                ..
+            })
+        ));
+        assert_eq!(client.last_ack_cursor(), SyncCursor::new(0));
     }
 
     #[test]
