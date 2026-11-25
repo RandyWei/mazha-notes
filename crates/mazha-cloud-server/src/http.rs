@@ -5,13 +5,24 @@
 //! 客户端 UI 禁用不是安全边界（D123）。
 
 use mazha_cloud_api::{
-    CONTENT_PROTOCOL, ContentUpdate, DocBody, DocUuid, IdempotencyKey, content_etag,
-    decode_state_vector_param, validate_content_frames, validate_state_vector,
+    Asset as ApiAsset, CONTENT_PROTOCOL, ContentUpdate, DocBody, DocUuid, ExportFormat,
+    IdempotencyKey, ImportConflict, ImportPlanResponse, ImportRequest, ImportResult,
+    MANIFEST_VERSION, ManifestAsset, ManifestDocument, PlannedAsset, PlannedDocument, SpaceId,
+    SpaceManifest, content_etag, decode_import_bytes, decode_state_vector_param,
+    validate_content_frames, validate_state_vector,
+};
+use mazha_cloud_import::{
+    ImportAction, ImportError, ImportFile, ImportPlanData, MANIFEST_FILE_NAME, PlannedAction,
+    build_space_zip, decode_zip, guess_mime, normalize_path, plan_import, sha256_hex,
 };
 use mazha_crdt::CrdtDoc;
+use mazha_export::{to_docx, to_epub, to_html_document, to_pdf};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
+use std::path::PathBuf;
 use tiny_http::{Header, Response, Server};
 
+use crate::assets::{AssetStore, FsAssets, MemoryAssets};
 use crate::auth::{
     hash_password, hash_token, issue_credential, new_device_code, normalize_code, verify_password,
 };
@@ -33,6 +44,9 @@ const CAPABILITIES: &[&str] = &[
     "pat",
     "audit",
     "content",
+    "import",
+    "export",
+    "assets",
 ];
 const DEVICE_CODE_TTL_SECONDS: i64 = 600;
 const SESSION_TTL_SECONDS: i64 = 30 * 24 * 3600;
@@ -119,8 +133,10 @@ impl HttpRequest {
 pub struct HttpResponse {
     /// HTTP 状态码。
     pub status: u16,
-    /// 响应正文（JSON 或纯文本）。
+    /// 响应正文（JSON 或纯文本）；二进制下载时为空串，内容见 `bytes`。
     pub body: String,
+    /// 真正写回 socket 的字节；文本响应与 `body` 一一对应。
+    pub bytes: Vec<u8>,
     /// Content-Type 值。
     pub content_type: String,
     /// 额外响应头。
@@ -130,9 +146,11 @@ pub struct HttpResponse {
 impl HttpResponse {
     /// 构造 JSON 响应。
     pub fn json(status: u16, value: &serde_json::Value) -> Self {
+        let body = value.to_string();
         Self {
             status,
-            body: value.to_string(),
+            bytes: body.as_bytes().to_vec(),
+            body,
             content_type: "application/json; charset=utf-8".to_owned(),
             headers: Vec::new(),
         }
@@ -143,6 +161,7 @@ impl HttpResponse {
         Self {
             status,
             body: body.to_owned(),
+            bytes: body.as_bytes().to_vec(),
             content_type: "application/json; charset=utf-8".to_owned(),
             headers: Vec::new(),
         }
@@ -153,7 +172,31 @@ impl HttpResponse {
         Self {
             status,
             body: body.to_owned(),
+            bytes: body.as_bytes().to_vec(),
             content_type: "text/plain; charset=utf-8".to_owned(),
+            headers: Vec::new(),
+        }
+    }
+
+    /// 构造二进制下载响应（导出文件与附件），正文不经过 UTF-8 字符串中转。
+    pub fn bytes(status: u16, content_type: &str, bytes: Vec<u8>) -> Self {
+        Self {
+            status,
+            body: String::new(),
+            bytes,
+            content_type: content_type.to_owned(),
+            headers: Vec::new(),
+        }
+    }
+
+    /// 构造 UTF-8 下载响应（Markdown/HTML），让 `body` 与 `bytes` 保持同一文本。
+    pub fn utf8_bytes(status: u16, content_type: &str, body: impl Into<String>) -> Self {
+        let body = body.into();
+        Self {
+            status,
+            bytes: body.as_bytes().to_vec(),
+            body,
+            content_type: content_type.to_owned(),
             headers: Vec::new(),
         }
     }
@@ -174,12 +217,14 @@ impl HttpResponse {
     }
 }
 
-/// 路由分发所需上下文：配置与存储；生命周期由调用方持有。
+/// 路由分发所需上下文：配置、元数据存储与附件字节存储；生命周期由调用方持有。
 pub struct RequestContext<'a> {
     /// 服务端配置。
     pub config: &'a Config,
     /// 同步存储实现。
     pub store: &'a dyn CloudStore,
+    /// 附件字节存储，与元数据按哈希关联。
+    pub assets: &'a dyn AssetStore,
 }
 
 /// 已认证请求的用户与凭证，注销时需要凭证 ID。
@@ -507,6 +552,10 @@ fn dispatch(request: &HttpRequest, context: &RequestContext<'_>) -> HttpResponse
         ("GET", ["api", "v1", "docs", uuid, "content"]) => get_content(request, context, uuid),
         ("POST", ["api", "v1", "docs", uuid, "content"]) => post_content(request, context, uuid),
         ("DELETE", ["api", "v1", "docs", uuid]) => delete_doc(request, context, uuid),
+        ("POST", ["api", "v1", "import"]) => import_space(request, context),
+        ("GET", ["api", "v1", "docs", uuid, "export"]) => export_document(request, context, uuid),
+        ("GET", ["api", "v1", "spaces", id, "export"]) => export_space(request, context, id),
+        ("GET", ["assets", hash]) => get_asset(request, context, hash),
         ("GET", ["api", "v1", "search"]) => search(request, context),
         ("GET", ["metrics"]) => Ok(HttpResponse::text(200, "mazha_cloud_up 1\n")),
         _ => Err(CloudError::NotFound),
@@ -1539,8 +1588,603 @@ fn post_content(
     content_response(uuid, state_vector, update.update_frames, new_etag)
 }
 
+/// 把导入纯 crate 的错误映射为服务端统一的 4xx/5xx；坏路径与坏 ZIP 都是参数错误。
+fn map_import_error(error: ImportError) -> CloudError {
+    match error {
+        ImportError::Api(error) => CloudError::from(error),
+        ImportError::Io(_) => CloudError::Storage(error.to_string()),
+        ImportError::Decode(_)
+        | ImportError::BadPath(_)
+        | ImportError::Zip(_)
+        | ImportError::Json(_) => CloudError::BadRequest(error.to_string()),
+    }
+}
+
+/// 文档路径判定：与 `mazha-cloud-import` 的计划规则保持一致（`.md` / `.markdown`）。
+///
+/// 附件也有 `doc_uuid` 占位，服务端必须靠路径区分，绝不能给附件建文档记录。
+fn is_document_path(path: &str) -> bool {
+    let extension = path
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    matches!(extension.as_deref(), Some("md" | "markdown"))
+}
+
+/// 为没有携带 UUID 的导入文件派生稳定 ID。
+///
+/// 必须把 `space_id` 一起纳入哈希：纯路径派生的 UUID 在两个知识库导入同名
+/// `README.md` 时会撞全局唯一键，导致第二个空间导入失败。带上空间后同一
+/// 空间内 dry-run 与正式提交仍得到同一 UUID（预览可复现），跨空间互不影响。
+fn stable_doc_uuid(space_id: &str, path: &str) -> Result<DocUuid> {
+    let seed = format!("{space_id}:{path}");
+    Ok(DocUuid::new(sha256_hex(seed.as_bytes()))?)
+}
+
+/// 合并请求条目与 ZIP 中的文件，供统一生成导入计划。
+///
+/// content/zip 均为 standard base64；整库导出 ZIP 的 `manifest.json` 会被剔除，
+/// 其中的 `doc_uuid` 回填给同名文档，使 roundtrip 后 ID 与路径保持不变。
+/// 同一路径同时出现在两处时以显式条目为准，避免计划把同一路径当成两次导入。
+fn import_files(request: &ImportRequest) -> Result<Vec<ImportFile>> {
+    let mut files: Vec<ImportFile> = Vec::new();
+    for entry in &request.entries {
+        let path = normalize_path(&entry.path).map_err(map_import_error)?;
+        let doc_uuid = match entry.doc_uuid.clone() {
+            Some(uuid) => Some(uuid),
+            // 显式条目没有 UUID 时按 (空间, 路径) 派生，保证预览与提交一致。
+            None => Some(stable_doc_uuid(request.space_id.as_str(), &path)?),
+        };
+        files.push(ImportFile {
+            path: entry.path.clone(),
+            bytes: decode_import_bytes(&entry.content)?,
+            doc_uuid,
+        });
+    }
+    let Some(zip) = request.zip.as_deref() else {
+        return Ok(files);
+    };
+    let decoded = decode_zip(&decode_import_bytes(zip)?).map_err(map_import_error)?;
+    let manifest: Option<SpaceManifest> = decoded
+        .iter()
+        .find(|file| file.path == MANIFEST_FILE_NAME)
+        .map(|file| serde_json::from_slice(&file.bytes))
+        .transpose()?;
+    let uuid_by_path: HashMap<String, DocUuid> = manifest
+        .map(|manifest| {
+            manifest
+                .documents
+                .into_iter()
+                .filter_map(|document| {
+                    normalize_path(&document.path)
+                        .ok()
+                        .map(|path| (path, document.doc_uuid))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut occupied: BTreeSet<String> = files
+        .iter()
+        .filter_map(|file| normalize_path(&file.path).ok())
+        .collect();
+    for mut file in decoded {
+        if file.path == MANIFEST_FILE_NAME {
+            continue;
+        }
+        if !occupied.insert(file.path.clone()) {
+            continue;
+        }
+        if is_document_path(&file.path) {
+            // 整库 ZIP 的 manifest 携带原始 UUID 时优先恢复，否则按 (空间, 路径) 派生。
+            file.doc_uuid = Some(match uuid_by_path.get(&file.path) {
+                Some(uuid) => uuid.clone(),
+                None => stable_doc_uuid(request.space_id.as_str(), &file.path)?,
+            });
+        }
+        files.push(file);
+    }
+    Ok(files)
+}
+
+/// 把纯 crate 的计划转换为冻结的 API 计划响应。
+///
+/// `referenced_by` 从文档动作收集并按哈希去重后排序，附件自身动作的占位 UUID
+/// 不进入 `documents`，避免客户端把附件误当成文档。
+fn plan_response(
+    plan: &ImportPlanData,
+    space_id: &str,
+    dry_run: bool,
+) -> Result<ImportPlanResponse> {
+    let mut documents = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut references: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for action in &plan.actions {
+        if action.action != ImportAction::Create {
+            conflicts.push(ImportConflict {
+                path: action.input_path.clone(),
+                reason: "目标路径已存在".to_owned(),
+                resolution: action.action.as_str().to_owned(),
+                final_path: (action.action == ImportAction::Rename)
+                    .then(|| action.final_path.clone()),
+            });
+        }
+        if is_document_path(&action.input_path) {
+            documents.push(PlannedDocument {
+                path: action.final_path.clone(),
+                doc_uuid: action.doc_uuid.clone(),
+                action: action.action.as_str().to_owned(),
+                size_bytes: u64::try_from(action.rewritten_bytes.len()).unwrap_or(u64::MAX),
+            });
+            for reference in &action.asset_refs {
+                references
+                    .entry(reference.asset_hash.clone())
+                    .or_default()
+                    .insert(reference.referenced_by.clone());
+            }
+        }
+    }
+    let mut assets = Vec::new();
+    for action in &plan.actions {
+        if is_document_path(&action.input_path) || action.action == ImportAction::Skip {
+            continue;
+        }
+        let hash = sha256_hex(&action.rewritten_bytes);
+        assets.push(PlannedAsset {
+            asset_hash: hash.clone(),
+            mime_type: guess_mime(&action.final_path, &action.rewritten_bytes),
+            size_bytes: u64::try_from(action.rewritten_bytes.len()).unwrap_or(u64::MAX),
+            referenced_by: references
+                .get(&hash)
+                .map(|paths| paths.iter().cloned().collect())
+                .unwrap_or_default(),
+        });
+    }
+    documents.sort_by(|left, right| left.path.cmp(&right.path));
+    assets.sort_by(|left, right| left.asset_hash.cmp(&right.asset_hash));
+    conflicts.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(ImportPlanResponse {
+        dry_run,
+        space_id: SpaceId::new(space_id)?,
+        documents,
+        assets,
+        conflicts,
+        total_bytes: plan.total_bytes(),
+    })
+}
+
+/// 写入一篇导入文档，并原子提交首个正文帧。
+///
+/// 新建文档直接使用 `CrdtDoc::from_text` 的完整更新；覆盖已有文档时必须在原
+/// CRDT 上生成「删除旧文本 + 插入新文本」的差量，否则简单追加帧只会把新旧正文
+/// 拼在一起。同 UUID 再次导入视为更新，避免幂等重试时重复插入。
+fn commit_document(
+    context: &RequestContext<'_>,
+    space_id: &str,
+    action: &PlannedAction,
+    order: usize,
+    now: i64,
+) -> Result<Document> {
+    let text = std::str::from_utf8(&action.rewritten_bytes)
+        .map_err(|_| CloudError::BadRequest("导入文档不是合法的 UTF-8 文本".to_owned()))?;
+    let title = action
+        .final_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(action.final_path.as_str())
+        .to_owned();
+    let sort_order = i32::try_from(order).unwrap_or(i32::MAX);
+
+    let mut existing = context
+        .store
+        .document_by_uuid(action.doc_uuid.as_str())?
+        .filter(|document| document.space_id == space_id);
+    if existing.is_none() && action.action == ImportAction::Overwrite {
+        // 路径相同但 UUID 不同（例如普通导入没有携带 ID）时，覆盖动作仍应落到
+        // 目标端已有文档上，否则会留下两条同别名文档，读起来仍是旧内容。
+        existing = context
+            .store
+            .list_documents(space_id)?
+            .into_iter()
+            .find(|document| {
+                document
+                    .aliases
+                    .iter()
+                    .any(|alias| alias == &action.final_path)
+            });
+    }
+
+    let document = match existing {
+        Some(mut current) => {
+            current.title = title;
+            current.aliases = vec![action.final_path.clone()];
+            current.sort_order = sort_order;
+            current.revision += 1;
+            current.updated_at = now;
+            current
+        }
+        None => {
+            let created = Document {
+                doc_uuid: action.doc_uuid.as_str().to_owned(),
+                space_id: space_id.to_owned(),
+                folder_id: None,
+                title,
+                aliases: vec![action.final_path.clone()],
+                head: None,
+                revision: 0,
+                sort_order,
+                deleted_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            context.store.insert_document(&created)?;
+            created
+        }
+    };
+
+    let (old_frames, old_etag) = stored_body(context.store, &document.doc_uuid)?;
+    let (frame, all_frames, state_vector) = if old_frames.is_empty() {
+        let fresh = CrdtDoc::from_text(text);
+        let frame = fresh.encode_update();
+        (frame.clone(), vec![frame], fresh.state_vector())
+    } else {
+        let before = rebuild_doc(&old_frames)?;
+        let mut staged = before.fork();
+        let length = staged.text().chars().count();
+        staged
+            .replace(0, length, text)
+            .map_err(|error| CloudError::Storage(format!("导入覆盖正文失败：{error}")))?;
+        // encode_diff 以覆盖前的状态向量为基准，应用后旧文本会被删除而非保留。
+        let frame = staged
+            .encode_diff(&before.state_vector())
+            .map_err(|error| CloudError::Storage(format!("导入差量编码失败：{error}")))?;
+        let mut all = old_frames;
+        all.push(frame.clone());
+        (frame, all, staged.state_vector())
+    };
+    let new_etag = content_etag(&state_vector, &all_frames);
+    context.store.append_content_frames(
+        &document.doc_uuid,
+        std::slice::from_ref(&frame),
+        Some(&old_etag),
+        &new_etag,
+    )?;
+    context.store.update_document(&document)?;
+    Ok(document)
+}
+
+/// 写入附件字节与元数据，按哈希去重并累计去重后的引用计数。
+///
+/// 字节来自计划中的**非文档动作**（文档动作的 `rewritten_bytes` 是正文，绝不能
+/// 当成附件）；引用次数则来自文档动作的 `asset_refs`，按 `referenced_by` 去重，
+/// 不重复统计同一文档对同一附件的多次引用。
+fn commit_assets(
+    context: &RequestContext<'_>,
+    plan: &ImportPlanData,
+    space_id: &str,
+) -> Result<Vec<ApiAsset>> {
+    let api_space = SpaceId::new(space_id)?;
+    let mut references: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for action in &plan.actions {
+        if !is_document_path(&action.input_path) || action.action == ImportAction::Skip {
+            continue;
+        }
+        for reference in &action.asset_refs {
+            references
+                .entry(reference.asset_hash.clone())
+                .or_default()
+                .insert(reference.referenced_by.clone());
+        }
+    }
+
+    // 同一哈希的多个附件路径只写一次；MIME 取排序最靠前的最终路径。
+    let mut done: BTreeSet<String> = BTreeSet::new();
+    let mut written = Vec::new();
+    for action in &plan.actions {
+        if is_document_path(&action.input_path) || action.action == ImportAction::Skip {
+            continue;
+        }
+        let hash = sha256_hex(&action.rewritten_bytes);
+        if !done.insert(hash.clone()) {
+            continue;
+        }
+        let existing = context.store.asset_by_hash(&hash)?;
+        // 哈希是全局键：若已被别的空间占用，拒绝导入以免把对方附件的归属改掉。
+        if let Some(asset) = &existing
+            && asset.space_id != api_space
+        {
+            return Err(CloudError::Conflict(
+                "附件哈希已被其他知识库占用".to_owned(),
+            ));
+        }
+        if existing.is_none() {
+            let asset = ApiAsset {
+                asset_hash: hash.clone(),
+                space_id: api_space.clone(),
+                mime_type: guess_mime(&action.final_path, &action.rewritten_bytes),
+                size_bytes: u64::try_from(action.rewritten_bytes.len()).unwrap_or(u64::MAX),
+                ref_count: 0,
+            };
+            context.store.insert_asset(&asset)?;
+            // 先写字节再更新计数：读请求看到计数时文件一定已经可取回。
+            context.assets.put(&hash, &action.rewritten_bytes)?;
+        }
+        // 即使本次没有文档引用（例如孤立的附件文件），也要把它计入结果。
+        let added =
+            u64::try_from(references.get(&hash).map_or(0, BTreeSet::len)).unwrap_or(u64::MAX);
+        let previous = existing.map_or(0, |asset| asset.ref_count);
+        context
+            .store
+            .set_asset_ref_count(&hash, previous.saturating_add(added))?;
+        written.push(
+            context
+                .store
+                .asset_by_hash(&hash)?
+                .ok_or(CloudError::NotFound)?,
+        );
+    }
+    written.sort_by(|left, right| left.asset_hash.cmp(&right.asset_hash));
+    Ok(written)
+}
+
+/// 导入端点：先鉴权再按服务端当前状态重算计划；dry-run 只返回计划且零写入。
+///
+/// 幂等键由 `handle_request` 统一校验与回放。正式提交忽略任何客户端缓存的计划，
+/// 以提交瞬间的目标端状态为准（防 TOCTOU）；三策略均由纯 crate 决策并落到审计。
+fn import_space(request: &HttpRequest, context: &RequestContext<'_>) -> Result<HttpResponse> {
+    let auth = authenticate(request, context)?;
+    let payload: ImportRequest = serde_json::from_slice(&request.body)?;
+    require_role(
+        context,
+        &auth.user.user_id,
+        payload.space_id.as_str(),
+        SpaceRole::Editor,
+    )?;
+    if context
+        .store
+        .space_by_id(payload.space_id.as_str())?
+        .is_none()
+    {
+        return Err(CloudError::NotFound);
+    }
+
+    let files = import_files(&payload)?;
+    let existing_paths: Vec<String> = context
+        .store
+        .list_documents(payload.space_id.as_str())?
+        .into_iter()
+        .flat_map(|document| document.aliases)
+        .collect();
+    let plan = plan_import(&files, &existing_paths, payload.policy).map_err(map_import_error)?;
+    if plan.total_bytes() > context.config.max_upload_bytes {
+        return Err(CloudError::TooLarge(
+            "导入正文与附件总字节数超过上传上限".to_owned(),
+        ));
+    }
+    let response_plan = plan_response(&plan, payload.space_id.as_str(), payload.dry_run)?;
+    if payload.dry_run {
+        // 预览必须零写入：不建文档、不写附件字节、不写审计（幂等缓存由统一入口负责）。
+        return Ok(HttpResponse::json(
+            200,
+            &serde_json::to_value(response_plan)?,
+        ));
+    }
+
+    let now = now_secs();
+    let mut documents = Vec::new();
+    let mut skipped = Vec::new();
+    for (index, action) in plan.actions.iter().enumerate() {
+        if action.action == ImportAction::Skip {
+            skipped.push(action.final_path.clone());
+        } else if is_document_path(&action.input_path) {
+            let stored = commit_document(context, payload.space_id.as_str(), action, index, now)?;
+            documents.push(crate::api_bridge::document_to_api(&stored)?);
+        }
+    }
+    let assets = commit_assets(context, &plan, payload.space_id.as_str())?;
+    write_audit(
+        context,
+        Some(&auth.user.user_id),
+        "document.import",
+        payload.space_id.as_str(),
+        request,
+    );
+    let result = ImportResult {
+        plan: response_plan,
+        documents,
+        assets,
+        skipped,
+    };
+    Ok(HttpResponse::json(200, &serde_json::to_value(result)?))
+}
+
+/// 解析单文档导出格式；非法或缺省参数一律 400，避免悄悄回退成另一种下载类型。
+fn export_format(request: &HttpRequest) -> Result<ExportFormat> {
+    let raw = request.query_param("format").ok_or_else(|| {
+        CloudError::BadRequest("缺少 format 参数，支持 md/html/pdf/docx/epub".to_owned())
+    })?;
+    match raw.as_str() {
+        "md" => Ok(ExportFormat::Md),
+        "html" => Ok(ExportFormat::Html),
+        "pdf" => Ok(ExportFormat::Pdf),
+        "docx" => Ok(ExportFormat::Docx),
+        "epub" => Ok(ExportFormat::Epub),
+        _ => Err(CloudError::BadRequest(format!(
+            "不支持的导出格式：{raw}，支持 md/html/pdf/docx/epub"
+        ))),
+    }
+}
+
+/// 单文档导出：从当前 CRDT 合并文本渲染，五种格式共用冻结 Content-Type。
+fn export_document(
+    request: &HttpRequest,
+    context: &RequestContext<'_>,
+    uuid: &str,
+) -> Result<HttpResponse> {
+    let auth = authenticate(request, context)?;
+    let document = context
+        .store
+        .document_by_uuid(uuid)?
+        .ok_or(CloudError::NotFound)?;
+    require_role(
+        context,
+        &auth.user.user_id,
+        &document.space_id,
+        SpaceRole::Reader,
+    )?;
+    let format = export_format(request)?;
+    let (frames, _) = stored_body(context.store, uuid)?;
+    let text = rebuild_doc(&frames)?.text();
+    // Markdown/HTML 保留字符串副本供单测与日志核对；二进制格式只走 bytes。
+    let response = match format {
+        ExportFormat::Md => HttpResponse::utf8_bytes(200, format.content_type(), text),
+        ExportFormat::Html => HttpResponse::utf8_bytes(
+            200,
+            format.content_type(),
+            to_html_document(&text, &document.title, None),
+        ),
+        ExportFormat::Pdf => {
+            let bytes = to_pdf(&text)
+                .map_err(|error| CloudError::Storage(format!("PDF 导出失败：{error}")))?
+                .bytes;
+            HttpResponse::bytes(200, format.content_type(), bytes)
+        }
+        ExportFormat::Docx => {
+            let bytes = to_docx(&text)
+                .map_err(|error| CloudError::Storage(format!("DOCX 导出失败：{error}")))?;
+            HttpResponse::bytes(200, format.content_type(), bytes)
+        }
+        ExportFormat::Epub => {
+            let bytes = to_epub(&text, &document.title)
+                .map_err(|error| CloudError::Storage(format!("EPUB 导出失败：{error}")))?;
+            HttpResponse::bytes(200, format.content_type(), bytes)
+        }
+    };
+    if u64::try_from(response.bytes.len()).unwrap_or(u64::MAX) > context.config.max_upload_bytes {
+        return Err(CloudError::TooLarge("导出结果超过大小上限".to_owned()));
+    }
+    Ok(response)
+}
+
+/// 从文件夹 ID 沿父链拼出层级路径；遇到脏数据或环时立即停止，避免导出挂死。
+fn folder_path(folders: &HashMap<String, Folder>, folder_id: Option<&str>) -> String {
+    let mut names = Vec::new();
+    let mut cursor = folder_id;
+    let mut hops = 0;
+    while let Some(id) = cursor {
+        if hops > 10_000 {
+            return String::new();
+        }
+        let Some(folder) = folders.get(id) else {
+            break;
+        };
+        names.push(folder.name.clone());
+        cursor = folder.parent_id.as_deref();
+        hops += 1;
+    }
+    names.reverse();
+    names.join("/")
+}
+
+/// 整库确定性 ZIP 导出：manifest、正文与附件全部按路径排序，重复导出逐字节一致。
+fn export_space(
+    request: &HttpRequest,
+    context: &RequestContext<'_>,
+    id: &str,
+) -> Result<HttpResponse> {
+    let auth = authenticate(request, context)?;
+    require_role(context, &auth.user.user_id, id, SpaceRole::Reader)?;
+    if context.store.space_by_id(id)?.is_none() {
+        return Err(CloudError::NotFound);
+    }
+    let documents = context.store.list_documents(id)?;
+    let folders: HashMap<String, Folder> = context
+        .store
+        .list_folders(id)?
+        .into_iter()
+        .map(|folder| (folder.folder_id.clone(), folder))
+        .collect();
+    let mut manifest_documents = Vec::new();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for document in &documents {
+        // 旧文档可能没有别名，用 UUID 派生可读路径，保证导出包仍可再次导入。
+        let raw_path = document
+            .aliases
+            .first()
+            .cloned()
+            .unwrap_or_else(|| format!("{}.md", document.doc_uuid));
+        let path = normalize_path(&raw_path).map_err(map_import_error)?;
+        let (frames, _) = stored_body(context.store, &document.doc_uuid)?;
+        let text = rebuild_doc(&frames)?.text();
+        manifest_documents.push(ManifestDocument {
+            path: path.clone(),
+            doc_uuid: DocUuid::new(&document.doc_uuid)?,
+            title: document.title.clone(),
+            folder_path: folder_path(&folders, document.folder_id.as_deref()),
+        });
+        files.push((path, text.into_bytes()));
+    }
+    manifest_documents.sort_by(|left, right| left.path.cmp(&right.path));
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut manifest_assets = Vec::new();
+    for asset in context.store.list_assets(id)? {
+        let bytes = context
+            .assets
+            .get(&asset.asset_hash)?
+            .ok_or_else(|| CloudError::Storage(format!("附件 {} 的字节缺失", asset.asset_hash)))?;
+        manifest_assets.push(ManifestAsset {
+            asset_hash: asset.asset_hash.clone(),
+            mime_type: asset.mime_type.clone(),
+            size_bytes: asset.size_bytes,
+        });
+        files.push((format!("assets/{}", asset.asset_hash), bytes));
+    }
+    let manifest = SpaceManifest {
+        version: MANIFEST_VERSION,
+        space_id: SpaceId::new(id)?,
+        documents: manifest_documents,
+        assets: manifest_assets,
+    };
+    let zip_bytes = build_space_zip(&manifest, &files).map_err(map_import_error)?;
+    if u64::try_from(zip_bytes.len()).unwrap_or(u64::MAX) > context.config.max_upload_bytes {
+        return Err(CloudError::TooLarge("导出 ZIP 超过大小上限".to_owned()));
+    }
+    Ok(HttpResponse::bytes(200, "application/zip", zip_bytes))
+}
+
+/// 附件下载：先按哈希找到归属空间，再做角色校验，最后才读取字节。
+fn get_asset(
+    request: &HttpRequest,
+    context: &RequestContext<'_>,
+    hash: &str,
+) -> Result<HttpResponse> {
+    let auth = authenticate(request, context)?;
+    let asset = context
+        .store
+        .asset_by_hash(hash)?
+        .ok_or(CloudError::NotFound)?;
+    require_role(
+        context,
+        &auth.user.user_id,
+        asset.space_id.as_str(),
+        SpaceRole::Reader,
+    )?;
+    let bytes = context.assets.get(hash)?.ok_or(CloudError::NotFound)?;
+    Ok(HttpResponse::bytes(200, &asset.mime_type, bytes))
+}
+
 /// 把解耦响应写回 tiny_http；请求体按配置上限截断，避免内存耗尽。
 pub fn serve(config: Config, store: Box<dyn CloudStore>) -> Result<()> {
+    // 附件字节后端与元数据后端同源选择：内存模式整体可自测，生产模式落盘
+    // 到 data_dir/assets，重启后字节仍在（元数据表也由 Postgres 持久化）。
+    let assets: Box<dyn AssetStore> = if config.store_backend == "memory" {
+        Box::new(MemoryAssets::new())
+    } else {
+        Box::new(FsAssets::new(
+            PathBuf::from(&config.data_dir).join("assets"),
+        ))
+    };
     let server =
         Server::http(&config.bind).map_err(|error| CloudError::Storage(error.to_string()))?;
     for mut incoming in server.incoming_requests() {
@@ -1572,10 +2216,11 @@ pub fn serve(config: Config, store: Box<dyn CloudStore>) -> Result<()> {
             let context = RequestContext {
                 config: &config,
                 store: store.as_ref(),
+                assets: assets.as_ref(),
             };
             handle_request(&request, &context)
         };
-        let mut tiny = Response::from_string(response.body).with_status_code(response.status);
+        let mut tiny = Response::from_data(response.bytes).with_status_code(response.status);
         if let Ok(header) =
             Header::from_bytes(b"Content-Type".as_slice(), response.content_type.as_bytes())
         {
@@ -1592,13 +2237,28 @@ pub fn serve(config: Config, store: Box<dyn CloudStore>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{Config, HttpRequest, HttpResponse, RequestContext, handle_request};
+    use crate::assets::{AssetStore, MemoryAssets};
     use crate::model::{SpaceRole, new_id};
     use crate::store::{CloudStore, InMemoryCloudStore};
     use mazha_cloud_api::{
-        ContentUpdate, DocBody, MAX_CONTENT_FRAME_BYTES, content_etag, encode_state_vector_param,
+        ConflictPolicy, ContentUpdate, DocBody, DocUuid, ExportFormat, ImportEntry,
+        ImportPlanResponse, ImportRequest, ImportResult, MANIFEST_VERSION, MAX_CONTENT_FRAME_BYTES,
+        SpaceId, content_etag, encode_import_bytes, encode_state_vector_param,
     };
+    use mazha_cloud_import::{parse_space_zip, sha256_hex};
     use mazha_crdt::CrdtDoc;
     use serde_json::{Value, json};
+
+    // 每个测试线程独立持有一个附件后端，让同一用例内多次请求共享字节；
+    // 内容寻址保证不同用例即使复用同一哈希也读到相同字节，不会互相污染。
+    std::thread_local! {
+        static TEST_ASSETS: MemoryAssets = MemoryAssets::new();
+    }
+
+    /// 在测试线程自己的附件后端上同步执行路由，避免把生命周期泄漏到测试外。
+    fn with_test_assets<R>(action: impl FnOnce(&dyn AssetStore) -> R) -> R {
+        TEST_ASSETS.with(|assets| action(assets))
+    }
 
     /// 测试配置：可选开放注册、可选托管标记，均不依赖进程环境。
     fn test_config(registration: bool, hosted: bool) -> Config {
@@ -1632,7 +2292,16 @@ mod tests {
             headers.push(("Authorization", header));
         }
         let request = HttpRequest::new(method, path, &headers, body.to_string());
-        handle_request(&request, &RequestContext { config, store })
+        with_test_assets(|assets| {
+            handle_request(
+                &request,
+                &RequestContext {
+                    config,
+                    store,
+                    assets,
+                },
+            )
+        })
     }
 
     /// 发起读请求（无需幂等键）。
@@ -1648,7 +2317,16 @@ mod tests {
             .map(|header| vec![("Authorization", header)])
             .unwrap_or_default();
         let request = HttpRequest::new("GET", path, &headers, "");
-        handle_request(&request, &RequestContext { config, store })
+        with_test_assets(|assets| {
+            handle_request(
+                &request,
+                &RequestContext {
+                    config,
+                    store,
+                    assets,
+                },
+            )
+        })
     }
 
     /// 注册并登录，返回 session token；首个用户自动成为管理员。
@@ -1707,14 +2385,15 @@ mod tests {
     fn instance_discovery_and_healthz() {
         let store = InMemoryCloudStore::new();
         let config = test_config(true, true);
-        let context = RequestContext {
-            config: &config,
-            store: &store,
-        };
-        let response = handle_request(
-            &HttpRequest::new("GET", "/api/v1/instance", &[], ""),
-            &context,
-        );
+        let request = HttpRequest::new("GET", "/api/v1/instance", &[], "");
+        let response = with_test_assets(|assets| {
+            let context = RequestContext {
+                config: &config,
+                store: &store,
+                assets,
+            };
+            handle_request(&request, &context)
+        });
         assert_eq!(response.status, 200);
         let body = response.body_json().unwrap();
         assert_eq!(body["content_protocol"], "mazha-cloud/1");
@@ -1722,12 +2401,22 @@ mod tests {
         assert_eq!(body["hosted"], true);
         assert_eq!(body["registration_enabled"], true);
         assert_eq!(body["max_upload_bytes"], config.max_upload_bytes);
-        assert!(
-            body["capabilities"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| item == "content"))
-        );
-        let health = handle_request(&HttpRequest::new("GET", "/healthz", &[], ""), &context);
+        let capabilities = body["capabilities"].as_array().unwrap();
+        for capability in ["content", "import", "export", "assets"] {
+            assert!(
+                capabilities.iter().any(|item| item == capability),
+                "实例发现缺少能力 {capability}"
+            );
+        }
+        let health_request = HttpRequest::new("GET", "/healthz", &[], "");
+        let health = with_test_assets(|assets| {
+            let context = RequestContext {
+                config: &config,
+                store: &store,
+                assets,
+            };
+            handle_request(&health_request, &context)
+        });
         assert_eq!(health.status, 200);
         assert_eq!(health.body_json().unwrap()["status"], "ok");
     }
@@ -1758,13 +2447,16 @@ mod tests {
             &[],
             json!({"username": "alice", "password": "password-123"}).to_string(),
         );
-        let response = handle_request(
-            &request,
-            &RequestContext {
-                config: &config,
-                store: &store,
-            },
-        );
+        let response = with_test_assets(|assets| {
+            handle_request(
+                &request,
+                &RequestContext {
+                    config: &config,
+                    store: &store,
+                    assets,
+                },
+            )
+        });
         assert_eq!(response.status, 400);
         let body = response.body_json().unwrap();
         assert_eq!(body["error"]["code"], "bad_request");
@@ -2313,13 +3005,16 @@ mod tests {
             ],
             "{ broken json",
         );
-        let response = handle_request(
-            &request,
-            &RequestContext {
-                config: &config,
-                store: &store,
-            },
-        );
+        let response = with_test_assets(|assets| {
+            handle_request(
+                &request,
+                &RequestContext {
+                    config: &config,
+                    store: &store,
+                    assets,
+                },
+            )
+        });
         assert_eq!(response.status, 400);
         assert_eq!(
             response.body_json().unwrap()["error"]["code"],
@@ -2891,5 +3586,632 @@ mod tests {
             .apply_update(&from_second.update_frames[0])
             .expect("最新增量帧应可应用");
         assert_eq!(latest.text(), local.text());
+    }
+
+    /// C3 导入测试夹具：拥有者 token、目标空间与同步存储。
+    struct ImportFixture {
+        /// 与路由共享的内存元数据存储。
+        store: InMemoryCloudStore,
+        /// 不依赖进程环境的配置。
+        config: Config,
+        /// 空间拥有者的 session token。
+        token: String,
+        /// 新建的目标空间 ID。
+        space_id: String,
+    }
+
+    /// 构造带一个可用空间的导入夹具；注册开关打开以便同用例再建其他用户。
+    fn import_fixture(slug: &str) -> ImportFixture {
+        let store = InMemoryCloudStore::new();
+        let config = test_config(true, false);
+        let token = register_and_login(&store, &config, "alice");
+        let space_id = create_space(&store, &config, &token, slug);
+        ImportFixture {
+            store,
+            config,
+            token,
+            space_id,
+        }
+    }
+
+    /// 构造一个导入条目，正文/ZIP 统一用冻结的 standard base64 编码。
+    fn import_entry(path: &str, bytes: &[u8], doc_uuid: Option<&str>) -> ImportEntry {
+        ImportEntry {
+            path: path.to_owned(),
+            content: encode_import_bytes(bytes),
+            doc_uuid: doc_uuid
+                .map(DocUuid::new)
+                .transpose()
+                .expect("测试 doc_uuid 必须合法"),
+        }
+    }
+
+    /// 调用导入端点；幂等键由调用方显式给出，便于验证回放与零写入。
+    fn call_import(fixture: &ImportFixture, request: &ImportRequest, key: &str) -> HttpResponse {
+        call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            "/api/v1/import",
+            key,
+            Some(&fixture.token),
+            serde_json::to_value(request).expect("ImportRequest 必须可序列化"),
+        )
+    }
+
+    /// 直接读取存储中的合并正文，用于验证导入后没有新旧正文拼接。
+    fn stored_text(store: &InMemoryCloudStore, uuid: &str) -> String {
+        let (frames, _) = store.content_frames(uuid).unwrap().unwrap();
+        decode_frames(&frames).text()
+    }
+
+    /// 建一篇带别名与初始正文的文档，供三种冲突策略共用。
+    fn create_doc_with_body(
+        store: &InMemoryCloudStore,
+        config: &Config,
+        token: &str,
+        space_id: &str,
+        path: &str,
+        body: &str,
+    ) -> String {
+        let created = call_write(
+            store,
+            config,
+            "POST",
+            &format!("/api/v1/spaces/{space_id}/docs"),
+            &fresh_key("conflict-doc"),
+            Some(token),
+            json!({"title": "冲突目标", "aliases": [path]}),
+        );
+        assert_eq!(created.status, 201, "{}", created.body);
+        let uuid = created.body_json().unwrap()["doc_uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let update = ContentUpdate {
+            update_frames: vec![CrdtDoc::from_text(body).encode_update()],
+            base_state_vector: None,
+        };
+        let written = call_write(
+            store,
+            config,
+            "POST",
+            &format!("/api/v1/docs/{uuid}/content"),
+            &fresh_key("conflict-body"),
+            Some(token),
+            serde_json::to_value(update).unwrap(),
+        );
+        assert_eq!(written.status, 200, "{}", written.body);
+        uuid
+    }
+
+    /// dry-run 只返回计划：文档、附件、审计都零写入，响应仍带冻结字段。
+    #[test]
+    fn import_dry_run_writes_nothing() {
+        let fixture = import_fixture("dry-run-space");
+        let body = "试导入\r\n";
+        let request = ImportRequest {
+            space_id: SpaceId::new(&fixture.space_id).unwrap(),
+            dry_run: true,
+            policy: ConflictPolicy::Rename,
+            entries: vec![import_entry("笔记/试.md", body.as_bytes(), None)],
+            zip: None,
+        };
+        let audit_before = fixture.store.list_audit(100).unwrap().len();
+        let response = call_import(&fixture, &request, &fresh_key("import-dry-run"));
+        assert_eq!(response.status, 200, "{}", response.body);
+        let plan: ImportPlanResponse = serde_json::from_str(&response.body).unwrap();
+        assert!(plan.dry_run);
+        assert_eq!(plan.space_id.as_str(), fixture.space_id);
+        assert_eq!(plan.documents.len(), 1);
+        assert_eq!(plan.documents[0].path, "笔记/试.md");
+        assert_eq!(plan.documents[0].action, "create");
+        assert_eq!(plan.total_bytes, body.len() as u64);
+        assert!(
+            fixture
+                .store
+                .list_documents(&fixture.space_id)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            fixture
+                .store
+                .list_assets(&fixture.space_id)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fixture.store.list_audit(100).unwrap().len(), audit_before);
+    }
+
+    /// 两个知识库导入同名文件必须得到不同 UUID：doc_uuid 是全局唯一键，
+    /// 只按路径派生会让第二个空间撞键；同时预览与正式提交仍须稳定一致。
+    #[test]
+    fn same_path_imports_into_two_spaces_get_distinct_uuids() {
+        let fixture = import_fixture("uuid-space-a");
+        let other_space = create_space(
+            &fixture.store,
+            &fixture.config,
+            &fixture.token,
+            "uuid-space-b",
+        );
+        let body = "同名文件\r\n";
+        let make_request = |space: &str, dry_run: bool| ImportRequest {
+            space_id: SpaceId::new(space).unwrap(),
+            dry_run,
+            policy: ConflictPolicy::Rename,
+            entries: vec![import_entry("README.md", body.as_bytes(), None)],
+            zip: None,
+        };
+        let preview_a = call_import(
+            &fixture,
+            &make_request(&fixture.space_id, true),
+            &fresh_key("uuid-preview-a"),
+        );
+        assert_eq!(preview_a.status, 200, "{}", preview_a.body);
+        let plan_a: ImportPlanResponse = serde_json::from_str(&preview_a.body).unwrap();
+        let first = call_import(
+            &fixture,
+            &make_request(&fixture.space_id, false),
+            &fresh_key("uuid-commit-a"),
+        );
+        assert_eq!(first.status, 200, "{}", first.body);
+        let first_uuid = serde_json::from_str::<ImportResult>(&first.body)
+            .unwrap()
+            .documents[0]
+            .doc_uuid
+            .clone();
+        assert_eq!(
+            plan_a.documents[0].doc_uuid, first_uuid,
+            "预览与提交的 UUID 必须一致"
+        );
+
+        let second = call_import(
+            &fixture,
+            &make_request(&other_space, false),
+            &fresh_key("uuid-commit-b"),
+        );
+        assert_eq!(second.status, 200, "{}", second.body);
+        let second_uuid = serde_json::from_str::<ImportResult>(&second.body)
+            .unwrap()
+            .documents[0]
+            .doc_uuid
+            .clone();
+        assert_ne!(first_uuid, second_uuid, "跨空间同名文件不得共用 doc_uuid");
+        assert_eq!(stored_text(&fixture.store, second_uuid.as_str()), body);
+    }
+
+    /// 导入写端点必须携带幂等键，且校验发生在鉴权与JSON解析之前。
+    #[test]
+    fn import_requires_idempotency_key() {
+        let fixture = import_fixture("import-key-space");
+        let request = HttpRequest::new(
+            "POST",
+            "/api/v1/import",
+            &[("Authorization", &format!("Bearer {}", fixture.token))],
+            json!({"space_id": fixture.space_id}).to_string(),
+        );
+        let response = with_test_assets(|assets| {
+            handle_request(
+                &request,
+                &RequestContext {
+                    config: &fixture.config,
+                    store: &fixture.store,
+                    assets,
+                },
+            )
+        });
+        assert_eq!(response.status, 400);
+        assert!(
+            response.body_json().unwrap()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Idempotency-Key")
+        );
+        assert!(
+            fixture
+                .store
+                .list_documents(&fixture.space_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// CJK、CRLF、front-matter 与 wiki-link 必须逐字进入 CRDT 正文。
+    #[test]
+    fn import_preserves_cjk_crlf_front_matter_and_wiki_link() {
+        let fixture = import_fixture("fidelity-space");
+        let source = "---\r\ntitle: 中文标题\r\ntags: [甲, 乙]\r\n---\r\n# 标题\r\n\r\n[[wiki链接]] 与 ![图](图.png)\r\n末行\r\n";
+        let request = ImportRequest {
+            space_id: SpaceId::new(&fixture.space_id).unwrap(),
+            dry_run: false,
+            policy: ConflictPolicy::Rename,
+            entries: vec![import_entry(
+                "笔记/中文.md",
+                source.as_bytes(),
+                Some("fidelity-uuid-甲"),
+            )],
+            zip: None,
+        };
+        let response = call_import(&fixture, &request, &fresh_key("import-fidelity"));
+        assert_eq!(response.status, 200, "{}", response.body);
+        let result: ImportResult = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(result.documents.len(), 1);
+        assert_eq!(result.documents[0].doc_uuid.as_str(), "fidelity-uuid-甲");
+        assert_eq!(stored_text(&fixture.store, "fidelity-uuid-甲"), source);
+        let content = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/docs/fidelity-uuid-甲/content",
+            Some(&fixture.token),
+        );
+        assert_eq!(content.status, 200);
+        assert_eq!(
+            decode_frames(&parse_body(&content).update_frames).text(),
+            source
+        );
+    }
+
+    /// 三种冲突策略都由纯 crate 决策，服务端必须按计划写入或不写。
+    #[test]
+    fn import_rename_skip_and_overwrite_policies() {
+        let old = "旧正文\r\n";
+        let new = "新正文\r\n";
+
+        let rename = import_fixture("rename-space");
+        let rename_uuid = create_doc_with_body(
+            &rename.store,
+            &rename.config,
+            &rename.token,
+            &rename.space_id,
+            "README.md",
+            old,
+        );
+        let rename_request = ImportRequest {
+            space_id: SpaceId::new(&rename.space_id).unwrap(),
+            dry_run: false,
+            policy: ConflictPolicy::Rename,
+            entries: vec![import_entry("README.md", new.as_bytes(), None)],
+            zip: None,
+        };
+        let renamed = call_import(&rename, &rename_request, &fresh_key("import-rename"));
+        assert_eq!(renamed.status, 200, "{}", renamed.body);
+        let rename_result: ImportResult = serde_json::from_str(&renamed.body).unwrap();
+        assert_eq!(rename_result.plan.documents[0].action, "rename");
+        assert_eq!(rename_result.plan.documents[0].path, "README-1.md");
+        assert_eq!(
+            rename.store.list_documents(&rename.space_id).unwrap().len(),
+            2
+        );
+        assert_eq!(stored_text(&rename.store, &rename_uuid), old);
+        let renamed_uuid = rename_result.documents[0].doc_uuid.as_str();
+        assert_eq!(stored_text(&rename.store, renamed_uuid), new);
+
+        let skip = import_fixture("skip-space");
+        let skip_uuid = create_doc_with_body(
+            &skip.store,
+            &skip.config,
+            &skip.token,
+            &skip.space_id,
+            "README.md",
+            old,
+        );
+        let skip_request = ImportRequest {
+            space_id: SpaceId::new(&skip.space_id).unwrap(),
+            dry_run: false,
+            policy: ConflictPolicy::Skip,
+            entries: vec![import_entry("README.md", new.as_bytes(), None)],
+            zip: None,
+        };
+        let skipped = call_import(&skip, &skip_request, &fresh_key("import-skip"));
+        assert_eq!(skipped.status, 200, "{}", skipped.body);
+        let skip_result: ImportResult = serde_json::from_str(&skipped.body).unwrap();
+        assert_eq!(skip_result.skipped, vec!["README.md"]);
+        assert_eq!(skip_result.plan.conflicts[0].resolution, "skip");
+        assert_eq!(skip.store.list_documents(&skip.space_id).unwrap().len(), 1);
+        assert_eq!(stored_text(&skip.store, &skip_uuid), old);
+
+        let overwrite = import_fixture("overwrite-space");
+        let overwrite_uuid = create_doc_with_body(
+            &overwrite.store,
+            &overwrite.config,
+            &overwrite.token,
+            &overwrite.space_id,
+            "README.md",
+            old,
+        );
+        let overwrite_request = ImportRequest {
+            space_id: SpaceId::new(&overwrite.space_id).unwrap(),
+            dry_run: false,
+            policy: ConflictPolicy::Overwrite,
+            entries: vec![import_entry(
+                "README.md",
+                new.as_bytes(),
+                Some(&overwrite_uuid),
+            )],
+            zip: None,
+        };
+        let overwritten = call_import(
+            &overwrite,
+            &overwrite_request,
+            &fresh_key("import-overwrite"),
+        );
+        assert_eq!(overwritten.status, 200, "{}", overwritten.body);
+        let overwrite_result: ImportResult = serde_json::from_str(&overwritten.body).unwrap();
+        assert_eq!(overwrite_result.plan.documents[0].action, "overwrite");
+        assert_eq!(
+            overwrite
+                .store
+                .list_documents(&overwrite.space_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        // 覆盖必须在原 CRDT 上删除旧文本，而不是把新旧正文拼接在一起。
+        assert_eq!(stored_text(&overwrite.store, &overwrite_uuid), new);
+    }
+
+    /// 相对资源链接改写为 `/assets/{hash}`，附件字节可按哈希下载且引用去重。
+    #[test]
+    fn import_rewrites_relative_assets_and_serves_bytes() {
+        let fixture = import_fixture("asset-space");
+        let asset_bytes = vec![0x00, 0xff, 0x80];
+        let source = "![图](../附件/图.png)\r\n链接：[文件](../附件/图.png)\r\n";
+        let request = ImportRequest {
+            space_id: SpaceId::new(&fixture.space_id).unwrap(),
+            dry_run: false,
+            policy: ConflictPolicy::Rename,
+            entries: vec![
+                import_entry("笔记/一.md", source.as_bytes(), None),
+                import_entry("附件/图.png", &asset_bytes, None),
+            ],
+            zip: None,
+        };
+        let response = call_import(&fixture, &request, &fresh_key("import-assets"));
+        assert_eq!(response.status, 200, "{}", response.body);
+        let result: ImportResult = serde_json::from_str(&response.body).unwrap();
+        let hash = sha256_hex(&asset_bytes);
+        let expected = format!("![图](/assets/{hash})\r\n链接：[文件](/assets/{hash})\r\n");
+        assert_eq!(
+            stored_text(&fixture.store, result.documents[0].doc_uuid.as_str()),
+            expected
+        );
+        assert_eq!(result.assets.len(), 1);
+        assert_eq!(result.assets[0].asset_hash, hash);
+        assert_eq!(result.assets[0].ref_count, 1, "同一文档多次引用只计一次");
+
+        let downloaded = call_read(
+            &fixture.store,
+            &fixture.config,
+            &format!("/assets/{hash}"),
+            Some(&fixture.token),
+        );
+        assert_eq!(downloaded.status, 200);
+        assert_eq!(downloaded.content_type, "image/png");
+        assert_eq!(downloaded.bytes, asset_bytes);
+    }
+
+    /// 五种单文档导出格式共用冻结 Content-Type，Markdown 响应体就是合并正文。
+    #[test]
+    fn export_document_supports_all_five_formats() {
+        let fixture = import_fixture("export-space");
+        let source = "# 中文标题\r\n\r\n正文含 CRLF 与 [wiki](链接)。\r\n";
+        let request = ImportRequest {
+            space_id: SpaceId::new(&fixture.space_id).unwrap(),
+            dry_run: false,
+            policy: ConflictPolicy::Rename,
+            entries: vec![import_entry("笔记/导出.md", source.as_bytes(), None)],
+            zip: None,
+        };
+        let imported = call_import(&fixture, &request, &fresh_key("import-export"));
+        assert_eq!(imported.status, 200, "{}", imported.body);
+        let uuid = serde_json::from_str::<ImportResult>(&imported.body)
+            .unwrap()
+            .documents[0]
+            .doc_uuid
+            .clone();
+
+        for format in [
+            ExportFormat::Md,
+            ExportFormat::Html,
+            ExportFormat::Pdf,
+            ExportFormat::Docx,
+            ExportFormat::Epub,
+        ] {
+            let response = call_read(
+                &fixture.store,
+                &fixture.config,
+                &format!("/api/v1/docs/{uuid}/export?format={}", format.as_str()),
+                Some(&fixture.token),
+            );
+            assert_eq!(response.status, 200, "{}", response.body);
+            assert_eq!(response.content_type, format.content_type());
+            assert!(!response.bytes.is_empty());
+            match format {
+                ExportFormat::Md => {
+                    assert_eq!(response.body, source);
+                    assert_eq!(response.bytes, source.as_bytes());
+                }
+                ExportFormat::Html => {
+                    assert!(response.body.contains("中文"));
+                    assert_eq!(response.bytes, response.body.as_bytes());
+                }
+                ExportFormat::Pdf => assert!(response.bytes.starts_with(b"%PDF")),
+                ExportFormat::Docx | ExportFormat::Epub => {
+                    assert!(response.bytes.starts_with(b"PK"))
+                }
+            }
+        }
+        let invalid = call_read(
+            &fixture.store,
+            &fixture.config,
+            &format!("/api/v1/docs/{uuid}/export?format=txt"),
+            Some(&fixture.token),
+        );
+        assert_eq!(invalid.status, 400);
+    }
+
+    /// 整库导出确定性 ZIP 可逐字节复现，导入后保留 doc_uuid、路径与附件。
+    #[test]
+    fn space_export_zip_is_byte_identical_and_roundtrips() {
+        let source = import_fixture("zip-source-space");
+        let asset_bytes = vec![0x11, 0x22, 0xff];
+        let source_text = "![图](../附件/图.png)\r\n中文正文\r\n";
+        let import_request = ImportRequest {
+            space_id: SpaceId::new(&source.space_id).unwrap(),
+            dry_run: false,
+            policy: ConflictPolicy::Rename,
+            entries: vec![
+                import_entry(
+                    "笔记/一.md",
+                    source_text.as_bytes(),
+                    Some("roundtrip-uuid-甲"),
+                ),
+                import_entry("附件/图.png", &asset_bytes, None),
+            ],
+            zip: None,
+        };
+        let imported = call_import(&source, &import_request, &fresh_key("zip-source-import"));
+        assert_eq!(imported.status, 200, "{}", imported.body);
+        let hash = sha256_hex(&asset_bytes);
+        let rewritten = format!("![图](/assets/{hash})\r\n中文正文\r\n");
+
+        let first = call_read(
+            &source.store,
+            &source.config,
+            &format!("/api/v1/spaces/{}/export", source.space_id),
+            Some(&source.token),
+        );
+        let second = call_read(
+            &source.store,
+            &source.config,
+            &format!("/api/v1/spaces/{}/export", source.space_id),
+            Some(&source.token),
+        );
+        assert_eq!(first.status, 200, "{}", first.body);
+        assert_eq!(second.status, 200);
+        assert_eq!(first.content_type, "application/zip");
+        assert_eq!(first.bytes, second.bytes, "同状态导出必须逐字节一致");
+
+        let zip = parse_space_zip(&first.bytes).unwrap();
+        assert_eq!(zip.manifest.version, MANIFEST_VERSION);
+        assert_eq!(zip.manifest.space_id.as_str(), source.space_id);
+        assert_eq!(zip.manifest.documents.len(), 1);
+        assert_eq!(zip.manifest.documents[0].path, "笔记/一.md");
+        assert_eq!(
+            zip.manifest.documents[0].doc_uuid.as_str(),
+            "roundtrip-uuid-甲"
+        );
+        assert_eq!(zip.manifest.assets.len(), 1);
+        assert_eq!(zip.manifest.assets[0].asset_hash, hash);
+        assert!(
+            zip.files
+                .iter()
+                .any(|(path, bytes)| path == "笔记/一.md" && bytes == rewritten.as_bytes())
+        );
+        assert!(
+            zip.files
+                .iter()
+                .any(|(path, bytes)| *path == format!("assets/{hash}") && bytes == &asset_bytes)
+        );
+
+        let destination = import_fixture("zip-destination-space");
+        let roundtrip_request = ImportRequest {
+            space_id: SpaceId::new(&destination.space_id).unwrap(),
+            dry_run: false,
+            policy: ConflictPolicy::Rename,
+            entries: Vec::new(),
+            zip: Some(encode_import_bytes(&first.bytes)),
+        };
+        let restored = call_import(
+            &destination,
+            &roundtrip_request,
+            &fresh_key("zip-roundtrip"),
+        );
+        assert_eq!(restored.status, 200, "{}", restored.body);
+        let result: ImportResult = serde_json::from_str(&restored.body).unwrap();
+        assert_eq!(result.documents.len(), 1);
+        assert_eq!(result.documents[0].doc_uuid.as_str(), "roundtrip-uuid-甲");
+        let document = destination
+            .store
+            .document_by_uuid("roundtrip-uuid-甲")
+            .unwrap()
+            .unwrap();
+        assert_eq!(document.aliases, vec!["笔记/一.md"]);
+        assert_eq!(
+            stored_text(&destination.store, "roundtrip-uuid-甲"),
+            rewritten
+        );
+        let downloaded = call_read(
+            &destination.store,
+            &destination.config,
+            &format!("/assets/{hash}"),
+            Some(&destination.token),
+        );
+        assert_eq!(downloaded.status, 200);
+        assert_eq!(downloaded.bytes, asset_bytes);
+    }
+
+    /// 越权导出与附件下载只返回固定 403，不泄露正文、空间 ID 或附件哈希。
+    #[test]
+    fn import_export_assets_are_forbidden_without_leaking_content() {
+        let fixture = import_fixture("forbidden-space");
+        let secret = "私有正文-不应泄露\r\n";
+        let asset_bytes = b"private-asset-bytes".to_vec();
+        let request = ImportRequest {
+            space_id: SpaceId::new(&fixture.space_id).unwrap(),
+            dry_run: false,
+            policy: ConflictPolicy::Rename,
+            entries: vec![
+                import_entry("私密.md", secret.as_bytes(), Some("secret-uuid-甲")),
+                import_entry("私密.bin", &asset_bytes, None),
+            ],
+            zip: None,
+        };
+        let imported = call_import(&fixture, &request, &fresh_key("forbidden-import"));
+        assert_eq!(imported.status, 200, "{}", imported.body);
+        let hash = sha256_hex(&asset_bytes);
+        let bob = register_and_login(&fixture.store, &fixture.config, "bob");
+
+        let doc_export = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/docs/secret-uuid-甲/export?format=md",
+            Some(&bob),
+        );
+        let space_export = call_read(
+            &fixture.store,
+            &fixture.config,
+            &format!("/api/v1/spaces/{}/export", fixture.space_id),
+            Some(&bob),
+        );
+        let missing_space = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/api/v1/spaces/missing-space/export",
+            Some(&bob),
+        );
+        let asset_download = call_read(
+            &fixture.store,
+            &fixture.config,
+            &format!("/assets/{hash}"),
+            Some(&bob),
+        );
+        for response in [&doc_export, &space_export, &missing_space, &asset_download] {
+            assert_eq!(response.status, 403);
+            assert_eq!(response.body_json().unwrap()["error"]["code"], "forbidden");
+            assert!(!response.body.contains(secret));
+            assert!(!response.body.contains(&fixture.space_id));
+            assert!(!response.body.contains(&hash));
+        }
+        assert_eq!(space_export.body, missing_space.body);
+
+        let missing_asset = call_read(
+            &fixture.store,
+            &fixture.config,
+            "/assets/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            Some(&fixture.token),
+        );
+        assert_eq!(missing_asset.status, 404);
     }
 }

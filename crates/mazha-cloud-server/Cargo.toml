@@ -9,6 +9,10 @@ description = "码札云空间同步服务端（实例发现、本地账号、�
 [dependencies]
 # 复用冻结的云 API 模型：内容帧约束、DocBody/ContentUpdate 与幂等键只有一份定义。
 mazha-cloud-api = { path = "../mazha-cloud-api" }
+# 导入计划、链接改写与确定性整库 ZIP 的纯逻辑；服务端只负责持久化与鉴权。
+mazha-cloud-import = { path = "../mazha-cloud-import" }
+# 单文档 HTML / PDF / DOCX / EPUB 渲染，与桌面端共用一套导出结果。
+mazha-export = { path = "../mazha-export" }
 # 正文两阶段解码/增量只依赖 yrs 核心，复用同一套 CRDT 语义。
 mazha-crdt = { path = "../mazha-crdt" }
 # doc_bodies.frame 是单个 bytea：用 bincode 序列化整个 Vec<Vec<u8>> 及顺序。

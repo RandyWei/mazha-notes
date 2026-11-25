@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use mazha_cloud_api::content_etag;
+use mazha_cloud_api::{Asset, content_etag};
 
 use crate::error::{CloudError, Result};
 use crate::model::{
@@ -108,6 +108,15 @@ pub trait CloudStore: Send + Sync {
     /// 最小搜索：标题/别名 LIKE 匹配，且只返回调用者可访问的未删除文档。
     fn search_documents(&self, query: &str, user_id: &str) -> Result<Vec<Document>>;
 
+    /// 写入附件元数据；同哈希已存在时幂等忽略，不改变已有空间与引用计数。
+    fn insert_asset(&self, asset: &Asset) -> Result<()>;
+    /// 按内容哈希查附件元数据；字节本身由 `AssetStore` 保存。
+    fn asset_by_hash(&self, hash: &str) -> Result<Option<Asset>>;
+    /// 列出空间下全部附件，供整库导出构造 manifest。
+    fn list_assets(&self, space_id: &str) -> Result<Vec<Asset>>;
+    /// 覆盖附件的引用计数；由导入逻辑按去重后的引用者数量计算。
+    fn set_asset_ref_count(&self, hash: &str, count: u64) -> Result<()>;
+
     /// 追加审计条目；实现层不接收 token。
     fn append_audit(&self, entry: &AuditEntry) -> Result<()>;
     /// 取最近若干条审计（最新在前）。
@@ -158,6 +167,8 @@ struct MemoryState {
     documents: HashMap<String, Document>,
     /// 文档 UUID → 正文帧与 etag；与 documents 在同一把锁下变更。
     doc_bodies: HashMap<String, MemoryDocBody>,
+    /// 内容哈希 → 附件元数据；字节另存于 `AssetStore`。
+    assets: HashMap<String, Asset>,
     /// 审计日志（追加顺序）。
     audits: Vec<AuditEntry>,
     /// 回收站快照。
@@ -386,6 +397,10 @@ impl CloudStore for InMemoryCloudStore {
         // 先取键集合再 retain，避免同一状态在闭包里被同时借为可变与不可变。
         let remaining: Vec<String> = state.documents.keys().cloned().collect();
         state.doc_bodies.retain(|uuid, _| remaining.contains(uuid));
+        // 附件索引也要随空间清理，否则删库后同哈希再导入会被错误的旧归属挡住。
+        state
+            .assets
+            .retain(|_, asset| asset.space_id.as_str() != space_id);
         Ok(())
     }
 
@@ -633,6 +648,40 @@ impl CloudStore for InMemoryCloudStore {
             })
             .cloned()
             .collect())
+    }
+
+    fn insert_asset(&self, asset: &Asset) -> Result<()> {
+        let mut state = self.lock()?;
+        // 内容地址是全局键：同哈希重复导入只保留首次的空间与计数，
+        // 否则后导入的空间会偷偷改写别人附件的归属。
+        state
+            .assets
+            .entry(asset.asset_hash.clone())
+            .or_insert_with(|| asset.clone());
+        Ok(())
+    }
+
+    fn asset_by_hash(&self, hash: &str) -> Result<Option<Asset>> {
+        Ok(self.lock()?.assets.get(hash).cloned())
+    }
+
+    fn list_assets(&self, space_id: &str) -> Result<Vec<Asset>> {
+        let state = self.lock()?;
+        let mut assets: Vec<Asset> = state
+            .assets
+            .values()
+            .filter(|asset| asset.space_id.as_str() == space_id)
+            .cloned()
+            .collect();
+        assets.sort_by(|left, right| left.asset_hash.cmp(&right.asset_hash));
+        Ok(assets)
+    }
+
+    fn set_asset_ref_count(&self, hash: &str, count: u64) -> Result<()> {
+        let mut state = self.lock()?;
+        let asset = state.assets.get_mut(hash).ok_or(CloudError::NotFound)?;
+        asset.ref_count = count;
+        Ok(())
     }
 
     fn append_audit(&self, entry: &AuditEntry) -> Result<()> {

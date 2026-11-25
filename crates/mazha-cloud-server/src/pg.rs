@@ -3,7 +3,7 @@
 //! 迁移只增不删、幂等执行；正文帧字段是 bytea，为 C2 内容协议预留。
 //! 角色、防环、搜索过滤在应用层完成，SQL 只负责持久化与索引查询。
 
-use mazha_cloud_api::content_etag;
+use mazha_cloud_api::{Asset, SpaceId, content_etag};
 use postgres::error::SqlState;
 use postgres::types::Json;
 use postgres::{Client, NoTls, Row};
@@ -41,6 +41,8 @@ impl PgStore {
         let mut client = self.lock()?;
         let mut transaction = client.transaction()?;
         transaction.batch_execute(include_str!("../migrations/001_init.sql"))?;
+        // 002 同样用 IF NOT EXISTS + ON CONFLICT，升级安装与全新安装都走同一路径。
+        transaction.batch_execute(include_str!("../migrations/002_assets.sql"))?;
         transaction.commit()?;
         Ok(())
     }
@@ -178,6 +180,18 @@ fn document_from_row(row: &Row) -> Result<Document> {
         deleted_at: row.get("deleted_at"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
+    })
+}
+
+/// 行 → 附件元数据；空间 ID 按冻结类型校验，避免脏数据变成跨库越权入口。
+fn asset_from_row(row: &Row) -> Result<Asset> {
+    let space_id = row.get::<_, String>("space_id");
+    Ok(Asset {
+        asset_hash: row.get("asset_hash"),
+        space_id: SpaceId::new(space_id)?,
+        mime_type: row.get("mime_type"),
+        size_bytes: u64::try_from(row.get::<_, i64>("size_bytes")).unwrap_or(0),
+        ref_count: u64::try_from(row.get::<_, i64>("ref_count")).unwrap_or(0),
     })
 }
 
@@ -808,6 +822,54 @@ impl CloudStore for PgStore {
             .iter()
             .map(document_from_row)
             .collect()
+    }
+
+    fn insert_asset(&self, asset: &Asset) -> Result<()> {
+        let mut client = self.lock()?;
+        // 哈希是主键：重复导入同内容时保留已有记录，不能让后一个空间改写归属。
+        client.execute(
+            "INSERT INTO assets (asset_hash, space_id, mime_type, size_bytes, ref_count)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (asset_hash) DO NOTHING",
+            &[
+                &asset.asset_hash,
+                &asset.space_id.as_str(),
+                &asset.mime_type,
+                &(i64::try_from(asset.size_bytes).unwrap_or(i64::MAX)),
+                &(i64::try_from(asset.ref_count).unwrap_or(i64::MAX)),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn asset_by_hash(&self, hash: &str) -> Result<Option<Asset>> {
+        let mut client = self.lock()?;
+        client
+            .query_opt("SELECT * FROM assets WHERE asset_hash = $1", &[&hash])?
+            .as_ref()
+            .map(asset_from_row)
+            .transpose()
+    }
+
+    fn list_assets(&self, space_id: &str) -> Result<Vec<Asset>> {
+        let mut client = self.lock()?;
+        client
+            .query(
+                "SELECT * FROM assets WHERE space_id = $1 ORDER BY asset_hash",
+                &[&space_id],
+            )?
+            .iter()
+            .map(asset_from_row)
+            .collect()
+    }
+
+    fn set_asset_ref_count(&self, hash: &str, count: u64) -> Result<()> {
+        let mut client = self.lock()?;
+        let rows = client.execute(
+            "UPDATE assets SET ref_count = $2 WHERE asset_hash = $1",
+            &[&hash, &(i64::try_from(count).unwrap_or(i64::MAX))],
+        )?;
+        require_rows(rows)
     }
 
     fn append_audit(&self, entry: &AuditEntry) -> Result<()> {

@@ -12,13 +12,15 @@ pub mod content;
 pub mod error;
 pub mod folder;
 pub mod id;
+pub mod import_export;
 pub mod model;
 
 // 扁平重导出，方便服务端与客户端只依赖一个 crate 路径即可使用冻结契约。
 pub use client::{
     CloudClient, ContentUpdate, CreateDocumentRequest, CreateFolderRequest, CreateShareRequest,
-    CreateSpaceRequest, DeviceCode, DeviceTokenRequest, LoginRequest, RegisterRequest,
-    UpdateDocumentRequest, UpdateFolderRequest, UpdateSpaceRequest,
+    CreateSpaceRequest, DeviceCode, DeviceTokenRequest, ImportRequest, LoginRequest,
+    RegisterRequest, UpdateDocumentRequest, UpdateFolderRequest, UpdateSpaceRequest,
+    decode_import_bytes, encode_import_bytes,
 };
 pub use content::{
     MAX_CONTENT_FRAME_BYTES, MAX_CONTENT_FRAMES, MAX_STATE_VECTOR_BYTES, content_etag,
@@ -30,6 +32,11 @@ pub use folder::would_create_cycle;
 pub use id::{
     DocUuid, FolderId, IdempotencyKey, MAX_ID_LEN, MAX_IDEMPOTENCY_KEY_LEN, SHARE_TOKEN_MAX_LEN,
     SHARE_TOKEN_MIN_ENTROPY_BITS, SHARE_TOKEN_MIN_LEN, ShareToken, SpaceId, UserId,
+};
+pub use import_export::{
+    ConflictPolicy, ExportFormat, ImportConflict, ImportEntry, ImportPlanResponse, ImportResult,
+    MANIFEST_VERSION, ManifestAsset, ManifestDocument, PlannedAsset, PlannedDocument,
+    SpaceManifest,
 };
 pub use model::{
     AccountStatus, Asset, AuditLog, CONTENT_PROTOCOL, CloudSpace, Credential, CredentialKind,
