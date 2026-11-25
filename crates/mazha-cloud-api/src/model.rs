@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::CloudApiError;
 use crate::id::{DocUuid, FolderId, SpaceId, UserId};
 
 // D133 导入/导出模型集中定义在 import_export 模块；这里再导出，便于只引用模型层的调用方
@@ -424,13 +425,180 @@ pub struct Trash {
     pub purge_at: i64,
 }
 
+// 以下为 C5（D135 / CLOUD-SPEC §7.1）冻结的历史、回收站、搜索与用量 wire 形状。
+// 这些结构只描述跨端可见的摘要/视图，不承载快照字节、分享 token 或任何凭据。
+
+/// 搜索查询词去空白后的最大字符数（按 Unicode 标量计，中文每字算一个）。
+pub const MAX_SEARCH_QUERY_CHARS: usize = 128;
+
+/// 历史列表项（`GET /api/v1/docs/{uuid}/revisions`，D135）。
+///
+/// 只暴露摘要元数据：**绝不带 `MZR1` 快照载荷字节**，**绝不绑定分享链接**，
+/// 调用方无法据此生成固定版本分享。`size_bytes` 描述快照大小，不是当前正文大小。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionSummary {
+    /// 历史快照 ID，供 `restore_revision` 定位；跨文档使用返回 404。
+    pub revision_id: String,
+    /// 快照所属文档；回滚后该 ID 保持不变。
+    pub doc_uuid: DocUuid,
+    /// 写入该快照的作者账号。
+    pub author: UserId,
+    /// 快照创建时间，Unix 秒。
+    pub created_at: i64,
+    /// 服务端写入的摘要说明，可为空串。
+    pub summary: String,
+    /// 快照载荷字节数（含 `MZR1` 前缀），供容量统计；载荷本身不返回。
+    pub size_bytes: u64,
+}
+
+/// 搜索结果项（`GET /api/v1/search`，D135）。
+///
+/// 服务端必须先做权限过滤再返回本结构；结果**不含分享 token、cookie 或凭据**，
+/// `snippet` 是命中点前后共不超过 96 个 Unicode 标量的安全文本。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    /// 命中文档稳定 ID；回滚与回收站恢复都不会改变它。
+    pub doc_uuid: DocUuid,
+    /// 命中文档所属知识库。
+    pub space_id: SpaceId,
+    /// 所在文件夹；`None` 表示位于知识库根目录。
+    pub folder_id: Option<FolderId>,
+    /// 命中时的文档标题原文。
+    pub title: String,
+    /// 命中附近的安全文本片段，≤96 个 Unicode 标量，不含标记或脚本。
+    pub snippet: String,
+}
+
+/// 搜索范围（`GET /api/v1/search?scope=`，D135）。
+///
+/// wire 取值严格为 `all` / `title` / `content`，大小写敏感；缺省为 [`Self::All`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchScope {
+    /// 同时搜标题/别名与当前合并正文（默认）。
+    #[default]
+    All,
+    /// 只搜标题与别名，不读正文。
+    Title,
+    /// 只搜服务端当前合并正文。
+    Content,
+}
+
+impl SearchScope {
+    /// 返回协议中的小写取值，供查询参数、日志与测试共用。
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Title => "title",
+            Self::Content => "content",
+        }
+    }
+
+    /// 解析 `scope` 查询参数，合法值见 [`Self::as_str`]。
+    ///
+    /// 两端空白会被忽略；空串不是合法取值，缺失参数应由 HTTP 层使用默认值。
+    ///
+    /// # Errors
+    /// 取值不是 `all` / `title` / `content` 时返回 [`CloudApiError::BadRequest`]
+    /// （400），中文文案列出全部合法取值，便于调用方自行修正。
+    pub fn parse(raw: &str) -> Result<Self, CloudApiError> {
+        match raw.trim() {
+            "all" => Ok(Self::All),
+            "title" => Ok(Self::Title),
+            "content" => Ok(Self::Content),
+            _ => Err(CloudApiError::BadRequest(
+                "scope 非法：合法取值为 all、title、content（默认 all）".to_owned(),
+            )),
+        }
+    }
+}
+
+/// 回收站列表项（`GET /api/v1/trash`，D135）。
+///
+/// 只是展示视图，不含实体快照字节；恢复动作由服务端读取快照，保留 `doc_uuid`、
+/// 原层级与分享链接，冲突时返回 409 而不是覆盖活文档。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashEntryView {
+    /// 回收站条目 ID，供恢复与立即清理定位。
+    pub trash_id: String,
+    /// 被删除实体类型的小写名，例如 `document` / `folder` / `space`。
+    pub entity_type: String,
+    /// 被删除实体的 ID 字符串，不含快照内容。
+    pub entity_id: String,
+    /// 执行删除的账号；旧数据或系统清理缺失时为 `None`。
+    pub deleted_by: Option<UserId>,
+    /// 删除时间，Unix 秒。
+    pub deleted_at: i64,
+    /// 计划彻底清理时间，Unix 秒；到期由列举/启动时的惰性清扫处理。
+    pub purge_after: i64,
+    /// 删除时保存的实体标题快照，可能与该文档当前标题不同。
+    pub title: String,
+}
+
+/// 用量报告（`GET /api/v1/usage`，D135）。
+///
+/// 全部字段都是当前实例内的聚合计数；附件按内容哈希去重，只统计实际占用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageReport {
+    /// 知识库数量。
+    pub spaces: u64,
+    /// 未彻底清理的文档数量。
+    pub documents: u64,
+    /// 去重后附件占用的字节数。
+    pub assets_bytes: u64,
+    /// 未撤销、未过期的分享链接数量。
+    pub shares: u64,
+    /// 保留中的历史快照数量。
+    pub revisions: u64,
+    /// 尚待清理的回收站条目数量。
+    pub trash_entries: u64,
+}
+
+/// 校验并规范化搜索查询词（`GET /api/v1/search?q=`，D135）。
+///
+/// 先按 `char::is_control` 检查原始串，再用 Unicode 空白规则 `trim`，最后按
+/// Unicode 标量计数；去空白后的长度不得超过 [`MAX_SEARCH_QUERY_CHARS`]。
+/// 空串合法，返回 trimmed 后的空串，由 HTTP 层直接给出空结果而不枚举知识库。
+///
+/// 控制字符在 trim **前**检查：`\r`、`\n`、`\t` 会被 `trim` 当作空白吞掉，
+/// 若先 trim 就会让它们借「空白」身份绕过校验；普通空格不受影响。
+///
+/// # Errors
+/// 含控制字符或去空白后超过 [`MAX_SEARCH_QUERY_CHARS`] 字符时返回
+/// [`CloudApiError::BadRequest`]（400），中文文案给出字段与限制。
+pub fn validate_search_query(q: &str) -> Result<String, CloudApiError> {
+    if q.chars().any(char::is_control) {
+        return Err(CloudApiError::BadRequest("q 不能包含控制字符".to_owned()));
+    }
+    let trimmed = q.trim();
+    let count = trimmed.chars().count();
+    if count > MAX_SEARCH_QUERY_CHARS {
+        return Err(CloudApiError::BadRequest(format!(
+            "q 去空白后不能超过 {MAX_SEARCH_QUERY_CHARS} 个字符（当前 {count} 个）"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        AccountStatus, CONTENT_PROTOCOL, CredentialKind, InstanceConfig, RunMode, ShareLink,
-        SharePermission, SpaceRole, Visibility,
+        AccountStatus, CONTENT_PROTOCOL, CredentialKind, InstanceConfig, MAX_SEARCH_QUERY_CHARS,
+        RevisionSummary, RunMode, SearchHit, SearchScope, ShareLink, SharePermission, SpaceRole,
+        TrashEntryView, UsageReport, Visibility, validate_search_query,
     };
     use crate::id::{DocUuid, FolderId, SpaceId, UserId};
+
+    /// 辅助断言：冻结的 wire 结构必须能 serde 往返。
+    fn assert_roundtrip<T>(value: &T)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let json = serde_json::to_string(value).expect("序列化失败");
+        let decoded: T = serde_json::from_str(&json).expect("反序列化失败");
+        assert_eq!(&decoded, value, "冻结字段 roundtrip 不一致：{json}");
+    }
 
     fn ids() -> (UserId, SpaceId, FolderId, DocUuid) {
         (
@@ -483,5 +651,149 @@ mod tests {
             ..link.clone()
         };
         assert!(!revoked.is_active_at(51));
+    }
+
+    #[test]
+    fn c5_wire结构体serde往返且不带快照字节() {
+        let (user, space, folder, doc) = ids();
+        let revision = RevisionSummary {
+            revision_id: "rev-一".to_owned(),
+            doc_uuid: doc.clone(),
+            author: user.clone(),
+            created_at: 1_700_000_000,
+            summary: "提交：中文 🀄".to_owned(),
+            size_bytes: 4096,
+        };
+        let json = serde_json::to_string(&revision).unwrap();
+        assert!(json.contains("\"size_bytes\":4096"));
+        assert!(
+            !json.contains("snapshot"),
+            "历史列表不得携带快照字节：{json}"
+        );
+        assert_roundtrip(&revision);
+
+        let hit = SearchHit {
+            doc_uuid: doc,
+            space_id: space.clone(),
+            folder_id: Some(folder),
+            title: "标题：中文".to_owned(),
+            snippet: "命中片段 🀄".to_owned(),
+        };
+        let json = serde_json::to_string(&hit).unwrap();
+        assert!(json.contains("\"folder_id\""));
+        assert!(
+            !json.contains("token") && !json.contains("cookie"),
+            "搜索结果不得含凭据：{json}"
+        );
+        assert_roundtrip(&hit);
+
+        let trash = TrashEntryView {
+            trash_id: "trash-一".to_owned(),
+            entity_type: "document".to_owned(),
+            entity_id: "doc-文档".to_owned(),
+            deleted_by: Some(user.clone()),
+            deleted_at: 1_700_000_001,
+            purge_after: 1_700_000_002,
+            title: "已删标题".to_owned(),
+        };
+        assert_roundtrip(&trash);
+        let anonymous = TrashEntryView {
+            deleted_by: None,
+            ..trash
+        };
+        let json = serde_json::to_string(&anonymous).unwrap();
+        assert!(json.contains("\"deleted_by\":null"));
+        assert_roundtrip(&anonymous);
+
+        let usage = UsageReport {
+            spaces: 1,
+            documents: 2,
+            assets_bytes: 3,
+            shares: 4,
+            revisions: 5,
+            trash_entries: 6,
+        };
+        let json = serde_json::to_string(&usage).unwrap();
+        assert!(json.contains("\"assets_bytes\":3"));
+        assert_roundtrip(&usage);
+    }
+
+    #[test]
+    fn 搜索范围取值默认解析与非法值400() {
+        assert_eq!(SearchScope::default(), SearchScope::All);
+        for (scope, name) in [
+            (SearchScope::All, "all"),
+            (SearchScope::Title, "title"),
+            (SearchScope::Content, "content"),
+        ] {
+            assert_eq!(scope.as_str(), name);
+            assert_eq!(
+                serde_json::to_string(&scope).unwrap(),
+                format!("\"{name}\"")
+            );
+            let decoded: SearchScope = serde_json::from_str(&format!("\"{name}\"")).unwrap();
+            assert_eq!(decoded, scope);
+            assert_eq!(SearchScope::parse(name).unwrap(), scope);
+            assert_eq!(SearchScope::parse(&format!("  {name} ")).unwrap(), scope);
+            assert_roundtrip(&scope);
+        }
+        for raw in ["", "ALL", "unknown", "标题"] {
+            let err = SearchScope::parse(raw).unwrap_err();
+            assert!(
+                matches!(err, crate::CloudApiError::BadRequest(_)),
+                "非法 scope 必须返回 BadRequest：{err}"
+            );
+            assert_eq!(err.status_code(), 400, "非法 scope 必须映射 400：{err}");
+            let message = err.to_string();
+            assert!(
+                message.contains("all") && message.contains("title") && message.contains("content"),
+                "错误文案须列出全部合法取值：{message}"
+            );
+        }
+        assert!(serde_json::from_str::<SearchScope>("\"ALL\"").is_err());
+    }
+
+    #[test]
+    fn 超长与含控制字符的查询词被拒绝为400() {
+        let long = "搜".repeat(MAX_SEARCH_QUERY_CHARS + 1);
+        let err = validate_search_query(&long).unwrap_err();
+        assert_eq!(err.status_code(), 400);
+        assert!(
+            err.to_string().contains("129"),
+            "超长文案应给出实际字符数：{err}"
+        );
+        for raw in [
+            "中\n文",
+            "a\u{0000}bc",
+            "密\u{007f}码",
+            "\u{0085}中文",
+            " \t ",
+        ] {
+            let err = validate_search_query(raw).unwrap_err();
+            assert!(
+                matches!(err, crate::CloudApiError::BadRequest(_)),
+                "控制字符必须返回 BadRequest：{raw:?} / {err}"
+            );
+            assert_eq!(err.status_code(), 400);
+            assert!(
+                err.to_string().contains("控制字符"),
+                "文案须指出控制字符：{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn 空查询词放行且按unicode标量计数() {
+        assert_eq!(validate_search_query("").unwrap(), "");
+        assert_eq!(validate_search_query("   ").unwrap(), "");
+        assert_eq!(validate_search_query(" \u{3000} ").unwrap(), "");
+        assert_eq!(
+            validate_search_query("  中文 🀄 \u{3000}").unwrap(),
+            "中文 🀄"
+        );
+        let boundary = "词".repeat(MAX_SEARCH_QUERY_CHARS);
+        assert_eq!(validate_search_query(&boundary).unwrap(), boundary);
+        let ascii = "x".repeat(MAX_SEARCH_QUERY_CHARS);
+        assert_eq!(validate_search_query(&ascii).unwrap(), ascii);
     }
 }

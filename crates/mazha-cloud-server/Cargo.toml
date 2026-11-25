@@ -11,6 +11,8 @@ description = "码札云空间同步服务端（实例发现、本地账号、�
 mazha-cloud-api = { path = "../mazha-cloud-api" }
 # 导入计划、链接改写与确定性整库 ZIP 的纯逻辑；服务端只负责持久化与鉴权。
 mazha-cloud-import = { path = "../mazha-cloud-import" }
+# 历史快照编解码、保留/清理计划、搜索匹配与配额/限流的纯逻辑（D135）。
+mazha-cloud-history = { path = "../mazha-cloud-history" }
 # 单文档 HTML / PDF / DOCX / EPUB 渲染，与桌面端共用一套导出结果。
 mazha-export = { path = "../mazha-export" }
 # 正文两阶段解码/增量只依赖 yrs 核心，复用同一套 CRDT 语义。

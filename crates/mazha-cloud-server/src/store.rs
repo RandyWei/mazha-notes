@@ -7,12 +7,12 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use mazha_cloud_api::{Asset, ShareLink, content_etag};
+use mazha_cloud_api::{Asset, Revision, ShareLink, content_etag};
 
 use crate::error::{CloudError, Result};
 use crate::model::{
     AccountStatus, AuditEntry, Credential, DeviceAuthorization, Document, Folder,
-    IdempotencyRecord, KnowledgeBase, LocalAccount, SpaceRole, TrashEntry,
+    IdempotencyRecord, KnowledgeBase, LocalAccount, SpaceRole, TrashEntry, UsageCounts,
 };
 
 pub use crate::pg::PgStore;
@@ -136,6 +136,38 @@ pub trait CloudStore: Send + Sync {
     /// 写入软删除快照。
     fn insert_trash(&self, entry: &TrashEntry) -> Result<()>;
 
+    /// 写入文档历史快照；快照 ID 重复返回 Conflict，文档不存在返回 NotFound。
+    fn insert_revision(&self, revision: &Revision) -> Result<()>;
+    /// 按文档 UUID 与快照 ID 查历史快照；跨文档或不存在返回 None。
+    fn revision_by_id(&self, doc_uuid: &str, revision_id: &str) -> Result<Option<Revision>>;
+    /// 列出文档的历史快照，按 created_at 降序、revision_id 降序，保证结果确定。
+    fn list_revisions(&self, doc_uuid: &str) -> Result<Vec<Revision>>;
+    /// 删除指定文档的一条历史快照；不存在时幂等成功。
+    fn delete_revision(&self, doc_uuid: &str, revision_id: &str) -> Result<()>;
+    /// 统计指定文档的历史快照条数，用于保留策略与配额判定。
+    fn count_revisions(&self, doc_uuid: &str) -> Result<u64>;
+
+    /// 列出回收站条目，按 deleted_at 降序；space 只能收窄（按实体所属空间过滤），
+    /// limit 为 0 表示不限制条数。
+    fn list_trash(&self, space: Option<&str>, limit: usize) -> Result<Vec<TrashEntry>>;
+    /// 按 ID 查回收站条目。
+    fn trash_by_id(&self, trash_id: &str) -> Result<Option<TrashEntry>>;
+    /// 立即清理一条回收站条目；不存在时幂等成功。
+    fn delete_trash(&self, trash_id: &str) -> Result<()>;
+
+    /// 列出用户有角色的活文档，供搜索与内容枚举使用。
+    ///
+    /// 显式 space 只能收窄结果，且收窄后仍校验角色；结果按 doc_uuid 排序。
+    fn visible_documents(&self, user_id: &str, space: Option<&str>) -> Result<Vec<Document>>;
+    /// 统计空间内活文档数；软删除条目不计入配额。
+    fn count_documents_in_space(&self, space: &str) -> Result<u64>;
+    /// 统计文档的分享链接数，含已撤销但尚未清理的行。
+    fn count_shares_for_doc(&self, doc_uuid: &str) -> Result<u64>;
+    /// 统计全部附件字节数；资产按哈希去重，重复引用不重复计费。
+    fn asset_bytes_total(&self) -> Result<u64>;
+    /// 汇总实例用量，口径与上面的单项计数一致，供 usage 接口一次性读取。
+    fn usage_counts(&self) -> Result<UsageCounts>;
+
     /// 读取幂等键对应的历史响应。
     fn idempotency_get(&self, identity: &str, key_hash: &str) -> Result<Option<IdempotencyRecord>>;
     /// 保存写请求的响应与状态码，供同键重试原样回放。
@@ -183,6 +215,8 @@ struct MemoryState {
     assets: HashMap<String, Asset>,
     /// 审计日志（追加顺序）。
     audits: Vec<AuditEntry>,
+    /// 历史快照：revision_id → 快照；doc_uuid 只在快照内保存，查询时再按文档过滤。
+    revisions: HashMap<String, Revision>,
     /// 回收站快照。
     trash: HashMap<String, TrashEntry>,
     /// (身份, 幂等键摘要) → 历史响应。
@@ -419,6 +453,13 @@ impl CloudStore for InMemoryCloudStore {
         // 先取键集合再 retain，避免同一状态在闭包里被同时借为可变与不可变。
         let remaining: Vec<String> = state.documents.keys().cloned().collect();
         state.doc_bodies.retain(|uuid, _| remaining.contains(uuid));
+        // PG 的 revisions.doc_uuid 带 ON DELETE CASCADE；内存库没有外键，显式删除孤儿快照，
+        // 否则删库后 usage_counts 仍把这些快照算进历史配额。
+        state.revisions.retain(|_, revision| {
+            remaining
+                .iter()
+                .any(|uuid| uuid == revision.doc_uuid.as_str())
+        });
         // 附件索引也要随空间清理，否则删库后同哈希再导入会被错误的旧归属挡住。
         state
             .assets
@@ -776,6 +817,177 @@ impl CloudStore for InMemoryCloudStore {
         Ok(())
     }
 
+    fn insert_revision(&self, revision: &Revision) -> Result<()> {
+        let mut state = self.lock()?;
+        // 与 PG 主键/外键语义保持一致：重复 ID 报冲突，文档不存在时不留孤儿快照。
+        if state.revisions.contains_key(&revision.revision_id) {
+            return Err(CloudError::Conflict("历史快照 ID 已存在".to_owned()));
+        }
+        if !state.documents.contains_key(revision.doc_uuid.as_str()) {
+            return Err(CloudError::NotFound);
+        }
+        state
+            .revisions
+            .insert(revision.revision_id.clone(), revision.clone());
+        Ok(())
+    }
+
+    fn revision_by_id(&self, doc_uuid: &str, revision_id: &str) -> Result<Option<Revision>> {
+        Ok(self
+            .lock()?
+            .revisions
+            .get(revision_id)
+            .filter(|revision| revision.doc_uuid.as_str() == doc_uuid)
+            .cloned())
+    }
+
+    fn list_revisions(&self, doc_uuid: &str) -> Result<Vec<Revision>> {
+        let state = self.lock()?;
+        let mut revisions: Vec<Revision> = state
+            .revisions
+            .values()
+            .filter(|revision| revision.doc_uuid.as_str() == doc_uuid)
+            .cloned()
+            .collect();
+        // HashMap 迭代无序；先按时间、再按 ID 反向排序，让同一批快照的列表稳定可比对。
+        revisions.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| right.revision_id.cmp(&left.revision_id))
+        });
+        Ok(revisions)
+    }
+
+    fn delete_revision(&self, doc_uuid: &str, revision_id: &str) -> Result<()> {
+        let mut state = self.lock()?;
+        // 只删属于自己的快照：传错 doc_uuid 时不能误删其他文档的历史。
+        let belongs = state
+            .revisions
+            .get(revision_id)
+            .is_some_and(|revision| revision.doc_uuid.as_str() == doc_uuid);
+        if belongs {
+            state.revisions.remove(revision_id);
+        }
+        Ok(())
+    }
+
+    fn count_revisions(&self, doc_uuid: &str) -> Result<u64> {
+        let count = self
+            .lock()?
+            .revisions
+            .values()
+            .filter(|revision| revision.doc_uuid.as_str() == doc_uuid)
+            .count();
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
+    }
+
+    fn list_trash(&self, space: Option<&str>, limit: usize) -> Result<Vec<TrashEntry>> {
+        let state = self.lock()?;
+        // trash 表本身没有 space 列：通过 entity_id 找回原文档所属空间，
+        // 实体已不存在时只在未指定 space 的全量列举中出现。
+        let mut entries: Vec<TrashEntry> = state
+            .trash
+            .values()
+            .filter(|entry| {
+                space.is_none_or(|expected| {
+                    state
+                        .documents
+                        .get(&entry.entity_id)
+                        .is_some_and(|document| document.space_id == expected)
+                })
+            })
+            .cloned()
+            .collect();
+        entries.sort_by(|left, right| {
+            right
+                .deleted_at
+                .cmp(&left.deleted_at)
+                .then_with(|| right.trash_id.cmp(&left.trash_id))
+        });
+        if limit > 0 {
+            entries.truncate(limit);
+        }
+        Ok(entries)
+    }
+
+    fn trash_by_id(&self, trash_id: &str) -> Result<Option<TrashEntry>> {
+        Ok(self.lock()?.trash.get(trash_id).cloned())
+    }
+
+    fn delete_trash(&self, trash_id: &str) -> Result<()> {
+        self.lock()?.trash.remove(trash_id);
+        Ok(())
+    }
+
+    fn visible_documents(&self, user_id: &str, space: Option<&str>) -> Result<Vec<Document>> {
+        let state = self.lock()?;
+        let mut documents: Vec<Document> = state
+            .documents
+            .values()
+            .filter(|document| document.deleted_at.is_none())
+            .filter(|document| space.is_none_or(|expected| document.space_id == expected))
+            // 先按空间收窄再查角色：非成员即使知道 doc_uuid 也拿不到任何条目。
+            .filter(|document| state.role_for_space(&document.space_id, user_id).is_some())
+            .cloned()
+            .collect();
+        // HashMap 迭代无序；按 doc_uuid 排序供搜索结果稳定比对。
+        documents.sort_by(|left, right| left.doc_uuid.cmp(&right.doc_uuid));
+        Ok(documents)
+    }
+
+    fn count_documents_in_space(&self, space: &str) -> Result<u64> {
+        let count = self
+            .lock()?
+            .documents
+            .values()
+            .filter(|document| document.space_id == space && document.deleted_at.is_none())
+            .count();
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
+    }
+
+    fn count_shares_for_doc(&self, doc_uuid: &str) -> Result<u64> {
+        let count = self
+            .lock_shares()?
+            .values()
+            .filter(|share| share.doc_uuid.as_str() == doc_uuid)
+            .count();
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
+    }
+
+    fn asset_bytes_total(&self) -> Result<u64> {
+        // 资产按哈希唯一；重复引用不该把同一份字节重复计入用量。
+        Ok(self
+            .lock()?
+            .assets
+            .values()
+            .fold(0_u64, |total, asset| total.saturating_add(asset.size_bytes)))
+    }
+
+    fn usage_counts(&self) -> Result<UsageCounts> {
+        // 先取分享计数并释放分享锁，再取主状态锁，避免两把锁嵌套导致死锁。
+        let shares = u64::try_from(self.lock_shares()?.len()).unwrap_or(u64::MAX);
+        let state = self.lock()?;
+        Ok(UsageCounts {
+            spaces: u64::try_from(state.spaces.len()).unwrap_or(u64::MAX),
+            documents: u64::try_from(
+                state
+                    .documents
+                    .values()
+                    .filter(|document| document.deleted_at.is_none())
+                    .count(),
+            )
+            .unwrap_or(u64::MAX),
+            assets_bytes: state
+                .assets
+                .values()
+                .fold(0_u64, |total, asset| total.saturating_add(asset.size_bytes)),
+            shares,
+            revisions: u64::try_from(state.revisions.len()).unwrap_or(u64::MAX),
+            trash_entries: u64::try_from(state.trash.len()).unwrap_or(u64::MAX),
+        })
+    }
+
     fn idempotency_get(&self, identity: &str, key_hash: &str) -> Result<Option<IdempotencyRecord>> {
         Ok(self
             .lock()?
@@ -821,7 +1033,78 @@ impl MemoryState {
 mod tests {
     use super::{CloudStore, InMemoryCloudStore};
     use crate::error::CloudError;
-    use mazha_cloud_api::{DocUuid, ShareLink, SharePermission, UserId};
+    use crate::model::{Document, KnowledgeBase, SpaceRole, TrashEntry, UsageCounts, Visibility};
+    use mazha_cloud_api::{Asset, DocUuid, Revision, ShareLink, SharePermission, UserId};
+
+    /// 构造测试文档；时间戳固定，排序断言不依赖当前时间。
+    fn document(uuid: &str, space: &str, title: &str) -> Document {
+        Document {
+            doc_uuid: uuid.to_owned(),
+            space_id: space.to_owned(),
+            folder_id: None,
+            title: title.to_owned(),
+            aliases: Vec::new(),
+            head: None,
+            revision: 0,
+            sort_order: 0,
+            deleted_at: None,
+            created_at: 10,
+            updated_at: 10,
+        }
+    }
+
+    /// 构造测试知识库；可见性取私有，避免公开性影响角色过滤断言。
+    fn space(id: &str, owner: &str) -> KnowledgeBase {
+        KnowledgeBase {
+            space_id: id.to_owned(),
+            owner_user_id: owner.to_owned(),
+            slug: format!("slug-{id}"),
+            name: format!("名称-{id}"),
+            description: String::new(),
+            icon: String::new(),
+            visibility: Visibility::Private,
+            sort_order: 0,
+            archived: false,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    /// 构造测试历史快照；快照内容用 MZR1 文本前缀，长度即外存 size_bytes。
+    fn revision(id: &str, doc: &str, created_at: i64, text: &str) -> Revision {
+        Revision {
+            revision_id: id.to_owned(),
+            doc_uuid: DocUuid::new(doc).expect("测试文档 UUID 应合法"),
+            snapshot: format!("MZR1{text}").into_bytes(),
+            author: UserId::new("用户-1").expect("测试用户 ID 应合法"),
+            created_at,
+            summary: text.to_owned(),
+        }
+    }
+
+    /// 构造回收站条目；snapshot 只用于确认按 ID 取回时原样保留。
+    fn trash(id: &str, entity_id: &str, deleted_at: i64) -> TrashEntry {
+        TrashEntry {
+            trash_id: id.to_owned(),
+            entity_type: "document".to_owned(),
+            entity_id: entity_id.to_owned(),
+            snapshot: serde_json::json!({ "doc_uuid": entity_id }),
+            deleted_by: Some("用户-1".to_owned()),
+            deleted_at,
+            purge_after: deleted_at + 100,
+        }
+    }
+
+    /// 构造测试附件元数据；size_bytes 直接决定用量统计结果。
+    fn asset(hash: &str, space: &str, size_bytes: u64) -> Asset {
+        Asset {
+            asset_hash: hash.to_owned(),
+            space_id: mazha_cloud_api::SpaceId::new(space).expect("测试空间 ID 应合法"),
+            mime_type: "image/png".to_owned(),
+            size_bytes,
+            ref_count: 1,
+        }
+    }
 
     /// 构造测试用分享链接；哈希取可读短串，只用于验证查找与排序。
     fn share(hash: &str, doc: &str, view_count: u64) -> ShareLink {
@@ -949,5 +1232,218 @@ mod tests {
             .increment_share_view("不存在")
             .expect("计数缺失应静默成功");
         assert_eq!(store.list_shares("文档-甲").unwrap(), Vec::new());
+    }
+
+    /// 历史：插入→按 ID 查→确定性排序→计数→删除幂等→跨文档查询与删除都返回 None/空操作。
+    #[test]
+    fn revision_lifecycle_is_scoped_and_deterministic() {
+        let store = InMemoryCloudStore::new();
+        store
+            .insert_document(&document("doc-a", "space-a", "甲"))
+            .expect("文档 A 应创建成功");
+        store
+            .insert_document(&document("doc-b", "space-b", "乙"))
+            .expect("文档 B 应创建成功");
+        for item in [
+            revision("rev-b", "doc-a", 200, "新快照"),
+            revision("rev-a", "doc-a", 200, "同秒快照"),
+            revision("rev-old", "doc-a", 100, "旧快照"),
+            revision("rev-other", "doc-b", 300, "别的文档"),
+        ] {
+            store.insert_revision(&item).expect("历史快照应写入成功");
+        }
+
+        assert_eq!(
+            store.revision_by_id("doc-a", "rev-b").unwrap(),
+            Some(revision("rev-b", "doc-a", 200, "新快照"))
+        );
+        assert_eq!(store.revision_by_id("doc-b", "rev-b").unwrap(), None);
+        let ids: Vec<String> = store
+            .list_revisions("doc-a")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.revision_id)
+            .collect();
+        assert_eq!(ids, vec!["rev-b", "rev-a", "rev-old"]);
+        assert_eq!(store.count_revisions("doc-a").unwrap(), 3);
+
+        assert!(matches!(
+            store.insert_revision(&revision("rev-b", "doc-b", 400, "重复 ID")),
+            Err(CloudError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.insert_revision(&revision("rev-x", "doc-不存在", 400, "孤儿")),
+            Err(CloudError::NotFound)
+        ));
+
+        store
+            .delete_revision("doc-a", "rev-a")
+            .expect("首次删除应成功");
+        store
+            .delete_revision("doc-a", "rev-a")
+            .expect("重复删除应幂等成功");
+        store
+            .delete_revision("doc-b", "rev-b")
+            .expect("跨文档删除应幂等成功");
+        assert_eq!(store.revision_by_id("doc-a", "rev-a").unwrap(), None);
+        assert_eq!(
+            store.revision_by_id("doc-a", "rev-b").unwrap(),
+            Some(revision("rev-b", "doc-a", 200, "新快照"))
+        );
+        assert_eq!(store.count_revisions("doc-a").unwrap(), 2);
+    }
+
+    /// 回收站：插入→按 ID 查→按时间与 ID 排序→space 收窄与 limit→删除幂等。
+    #[test]
+    fn trash_lookup_space_filter_and_delete() {
+        let store = InMemoryCloudStore::new();
+        for doc in [
+            document("doc-a", "space-a", "甲"),
+            document("doc-b", "space-b", "乙"),
+        ] {
+            store.insert_document(&doc).expect("文档应创建成功");
+        }
+        for item in [
+            trash("t-2", "doc-b", 200),
+            trash("t-1", "doc-a", 100),
+            trash("t-3", "doc-a", 100),
+        ] {
+            store.insert_trash(&item).expect("回收站条目应写入成功");
+        }
+
+        let ids: Vec<String> = store
+            .list_trash(None, 0)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.trash_id)
+            .collect();
+        assert_eq!(ids, vec!["t-2", "t-3", "t-1"]);
+        let ids: Vec<String> = store
+            .list_trash(Some("space-a"), 0)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.trash_id)
+            .collect();
+        assert_eq!(ids, vec!["t-3", "t-1"]);
+        assert_eq!(
+            store.list_trash(Some("space-不存在"), 0).unwrap(),
+            Vec::new()
+        );
+        assert_eq!(store.list_trash(None, 1).unwrap().len(), 1);
+        assert_eq!(
+            store.trash_by_id("t-1").unwrap(),
+            Some(trash("t-1", "doc-a", 100))
+        );
+
+        store.delete_trash("t-1").expect("首次清理应成功");
+        store.delete_trash("t-1").expect("重复清理应幂等成功");
+        store.delete_trash("t-不存在").expect("未知条目应幂等成功");
+        assert_eq!(store.trash_by_id("t-1").unwrap(), None);
+    }
+
+    /// 搜索可见文档：活文档 + 角色过滤 + space 只能收窄，非成员拿不到任何条目。
+    #[test]
+    fn visible_documents_respect_role_and_space() {
+        let store = InMemoryCloudStore::new();
+        store
+            .insert_space(&space("space-a", "user-a"))
+            .expect("空间 A 应创建成功");
+        store
+            .insert_space(&space("space-b", "user-b"))
+            .expect("空间 B 应创建成功");
+        store
+            .set_member_role("space-a", "user-c", SpaceRole::Reader)
+            .expect("成员角色应设置成功");
+        store
+            .insert_document(&document("doc-b", "space-b", "乙"))
+            .expect("文档应创建成功");
+        store
+            .insert_document(&document("doc-a1", "space-a", "甲一"))
+            .expect("文档应创建成功");
+        store
+            .insert_document(&document("doc-a2", "space-a", "甲二"))
+            .expect("文档应创建成功");
+        store
+            .soft_delete_document("doc-a2", 100)
+            .expect("软删除应成功");
+
+        assert_eq!(
+            store.visible_documents("user-a", None).unwrap(),
+            vec![document("doc-a1", "space-a", "甲一")]
+        );
+        assert_eq!(
+            store.visible_documents("user-c", Some("space-a")).unwrap(),
+            vec![document("doc-a1", "space-a", "甲一")]
+        );
+        assert!(
+            store
+                .visible_documents("user-b", Some("space-a"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .visible_documents("user-a", Some("space-b"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// 配额计数：空间/分享/资产字节单项口径与 usage_counts 汇总口径一致。
+    #[test]
+    fn quota_counts_match_usage_summary() {
+        let store = InMemoryCloudStore::new();
+        for item in [space("space-a", "user-a"), space("space-b", "user-a")] {
+            store.insert_space(&item).expect("空间应创建成功");
+        }
+        for doc in [
+            document("doc-a", "space-a", "甲"),
+            document("doc-b", "space-a", "乙"),
+            document("doc-c", "space-b", "丙"),
+        ] {
+            store.insert_document(&doc).expect("文档应创建成功");
+        }
+        store
+            .soft_delete_document("doc-c", 100)
+            .expect("软删除应成功");
+        for link in [share("hash-a", "doc-a", 0), share("hash-b", "doc-a", 0)] {
+            store.insert_share(&link).expect("分享应创建成功");
+        }
+        store
+            .revoke_share("doc-a", "hash-b", 200)
+            .expect("撤销应成功");
+        for item in [
+            asset("hash-1", "space-a", 100),
+            asset("hash-2", "space-a", 200),
+            asset("hash-1", "space-b", 999),
+        ] {
+            store.insert_asset(&item).expect("附件应写入成功");
+        }
+        for item in [
+            revision("rev-1", "doc-a", 10, "一"),
+            revision("rev-2", "doc-a", 20, "二"),
+        ] {
+            store.insert_revision(&item).expect("历史应写入成功");
+        }
+        store
+            .insert_trash(&trash("t-1", "doc-a", 300))
+            .expect("回收站条目应写入成功");
+
+        assert_eq!(store.count_documents_in_space("space-a").unwrap(), 2);
+        assert_eq!(store.count_documents_in_space("space-b").unwrap(), 0);
+        assert_eq!(store.count_shares_for_doc("doc-a").unwrap(), 2);
+        assert_eq!(store.asset_bytes_total().unwrap(), 300);
+        assert_eq!(store.count_revisions("doc-a").unwrap(), 2);
+        assert_eq!(
+            store.usage_counts().unwrap(),
+            UsageCounts {
+                spaces: 2,
+                documents: 2,
+                assets_bytes: 300,
+                shares: 2,
+                revisions: 2,
+                trash_entries: 1,
+            }
+        );
     }
 }

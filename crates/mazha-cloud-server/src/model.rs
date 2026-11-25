@@ -196,6 +196,26 @@ pub struct TrashEntry {
     pub purge_after: i64,
 }
 
+/// 实例用量计数，供 `GET /api/v1/usage` 与配额判定使用。
+///
+/// 各字段只在服务端按表统计，不信任客户端上报；同一份口径同时供内存与 PostgreSQL
+/// 后端实现，避免两个后端给出不同的配额判断。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UsageCounts {
+    /// 实例内的知识库总数（含归档空间）。
+    pub spaces: u64,
+    /// 未软删除的活文档数；回收站中的文档不计入。
+    pub documents: u64,
+    /// 全部附件字节数之和，按内容哈希去重，重复引用不重复计数。
+    pub assets_bytes: u64,
+    /// 分享链接总数，含已撤销但尚未清理的行。
+    pub shares: u64,
+    /// 历史快照总数，包含尚未到保留期清理的旧条目。
+    pub revisions: u64,
+    /// 回收站中尚未清理的条目数。
+    pub trash_entries: u64,
+}
+
 /// 幂等键对应的已保存响应。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdempotencyRecord {

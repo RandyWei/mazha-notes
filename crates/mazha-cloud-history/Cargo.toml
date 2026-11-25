@@ -1,0 +1,16 @@
+[package]
+name = "mazha-cloud-history"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "AGPL-3.0-or-later"
+description = "码札云历史 / 回收站 / 中文搜索 / 配额限流纯 Rust 逻辑（C5）"
+
+[dependencies]
+# 搜索范围枚举属于云 API 冻结契约，本 crate 必须复用，避免服务端与逻辑层各造一套。
+mazha-cloud-api = { path = "../mazha-cloud-api" }
+# 统一中文错误文案的派生实现。
+thiserror = "2"
+
+[lints]
+workspace = true

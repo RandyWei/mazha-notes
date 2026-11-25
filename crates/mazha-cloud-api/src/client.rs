@@ -15,7 +15,7 @@ use crate::import_export::{
 };
 use crate::model::{
     Credential, DocBody, Document, Folder, InstanceConfig, KnowledgeBase, LocalAccount, Revision,
-    ShareLink, Visibility,
+    SearchHit, SearchScope, ShareLink, TrashEntryView, UsageReport, Visibility,
 };
 use crate::shares::CreatedShare;
 
@@ -163,6 +163,12 @@ pub struct ContentUpdate {
     /// 以保持旧 JSON 兼容。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_state_vector: Option<Vec<u8>>,
+    /// 本次内容提交的历史摘要，供 C5 历史列表展示；缺省为空串。
+    ///
+    /// `None` 或字段缺失等价于空串摘要；服务端在成功合并后把它写入对应的
+    /// [`Revision::summary`]。摘要只用于展示，不参与冲突检测与分享。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 /// 导入请求（`POST /api/v1/import`，D133 冻结）。
@@ -452,22 +458,85 @@ pub trait CloudClient {
         key: &IdempotencyKey,
     ) -> Result<DocBody, CloudApiError>;
 
-    /// 列举历史快照（`GET /api/v1/docs/{uuid}/revisions`）；不用于分享。
+    /// 列举历史快照（`GET /api/v1/docs/{uuid}/revisions`）；摘要新→旧，不用于分享。
+    ///
+    /// 列表只有元数据，不含快照字节；历史条目不会被绑定为固定版本分享链接。
     ///
     /// # Errors
-    /// 无权限返回 `Forbidden`。
+    /// 无权限返回 `Forbidden`，文档不存在返回 `NotFound`。
     fn list_revisions(&self, doc_uuid: &DocUuid) -> Result<Vec<Revision>, CloudApiError>;
 
     /// 回滚到指定快照（`POST /api/v1/docs/{uuid}/revisions/{id}/restore`）。
     ///
+    /// 服务端先写一条「回滚前」快照，再替换正文、递增 `document.revision`；
+    /// **保留 `doc_uuid` 与全部分享链接**，绝不生成固定版本分享。
+    ///
     /// # Errors
-    /// 快照不存在或已过期返回 `NotFound` / `Conflict`。
+    /// 未知 id 或跨文档的 id 返回 `NotFound`（404）；快照已清理/过期对应 HTTP 410
+    /// （由传输层按服务端语义翻译）；角色不足返回 `Forbidden`。
     fn restore_revision(
         &self,
         doc_uuid: &DocUuid,
         revision_id: &str,
         key: &IdempotencyKey,
     ) -> Result<Document, CloudApiError>;
+
+    /// 中文搜索（`GET /api/v1/search?q=&space=&scope=`，D135）。
+    ///
+    /// 调用方应先用 [`crate::validate_search_query`] 规范化 `q`：空串合法，服务端
+    /// 返回空结果且不枚举知识库。`space` 为 `Some` 时只能收窄范围，无权限返回空
+    /// 结果 200，不泄露存在性。结果的 `SearchHit.snippet` ≤96 字，绝不含 token/cookie。
+    ///
+    /// # Errors
+    /// 非法查询词或 scope 返回 `BadRequest`（400）；鉴权与网络错误由实现翻译。
+    fn search(
+        &self,
+        q: &str,
+        space: Option<&SpaceId>,
+        scope: SearchScope,
+    ) -> Result<Vec<SearchHit>, CloudApiError>;
+
+    /// 列举当前用户可见的回收站条目（`GET /api/v1/trash?space=&limit=`，D135）。
+    ///
+    /// 返回的是摘要视图而非实体快照；到期条目由服务端惰性清扫后才从列表消失。
+    ///
+    /// # Errors
+    /// 非法 `limit` 返回 `BadRequest`（400），未认证返回 `Unauthorized`。
+    fn list_trash(
+        &self,
+        space: Option<&SpaceId>,
+        limit: usize,
+    ) -> Result<Vec<TrashEntryView>, CloudApiError>;
+
+    /// 从回收站恢复实体（`POST /api/v1/trash/{id}/restore`，D135）。
+    ///
+    /// 文档恢复时**保留 `doc_uuid`、原层级与分享链接**；若 UUID 已被活文档占用
+    /// 或归一化路径撞到活文档，服务端返回 409，绝不覆盖。
+    ///
+    /// # Errors
+    /// 条目不存在返回 `NotFound`（404），冲突返回 `Conflict`（409），角色不足返回
+    /// `Forbidden`。
+    fn restore_trash(
+        &self,
+        trash_id: &str,
+        key: &IdempotencyKey,
+    ) -> Result<Document, CloudApiError>;
+
+    /// 立即彻底清理回收站条目（`DELETE /api/v1/trash/{id}`，D135）。
+    ///
+    /// 服务端递减附件引用计数，只有计数归零才删除字节；写操作必须带幂等键。
+    ///
+    /// # Errors
+    /// 条目不存在返回 `NotFound`（404），角色不足返回 `Forbidden`。
+    fn purge_trash(&self, trash_id: &str, key: &IdempotencyKey) -> Result<(), CloudApiError>;
+
+    /// 读取当前实例的用量汇总（`GET /api/v1/usage`，D135）。
+    ///
+    /// 返回知识库、文档、附件字节、分享、历史与回收站的聚合计数，供配额提示使用。
+    ///
+    /// # Errors
+    /// 未认证返回 `Unauthorized`。
+    fn usage(&self) -> Result<UsageReport, CloudApiError>;
 
     /// 创建文档级实时只读分享（`POST /api/v1/docs/{uuid}/shares`）。
     ///
@@ -558,7 +627,9 @@ pub trait CloudClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloudClient, ImportRequest, decode_import_bytes, encode_import_bytes};
+    use super::{
+        CloudClient, ContentUpdate, ImportRequest, decode_import_bytes, encode_import_bytes,
+    };
     use crate::error::CloudApiError;
     use crate::id::SpaceId;
 
@@ -600,6 +671,28 @@ mod tests {
                 "错误文案须定位导入字段：{err}"
             );
         }
+    }
+
+    #[test]
+    fn 内容提交摘要字段兼容新旧json() {
+        // 旧客户端只带帧与可选基准：summary 缺省为 None，等价于空串摘要。
+        let old: ContentUpdate = serde_json::from_str(r#"{"update_frames":[[1,2,255]]}"#).unwrap();
+        assert_eq!(old.update_frames, vec![vec![1, 2, 255]]);
+        assert_eq!(old.base_state_vector, None);
+        assert_eq!(old.summary, None);
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("summary"), "None 摘要不写入 JSON：{json}");
+
+        // 新客户端带中文摘要时必须原样往返，供服务端写入 Revision.summary。
+        let new: ContentUpdate = serde_json::from_str(
+            r#"{"update_frames":[[3]],"base_state_vector":[1],"summary":"回滚前：中文 🀄"}"#,
+        )
+        .unwrap();
+        assert_eq!(new.summary.as_deref(), Some("回滚前：中文 🀄"));
+        assert_eq!(new.base_state_vector, Some(vec![1]));
+        let json = serde_json::to_string(&new).unwrap();
+        let roundtrip: ContentUpdate = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, new);
     }
 
     #[test]
