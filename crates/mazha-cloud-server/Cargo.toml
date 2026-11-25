@@ -1,0 +1,25 @@
+[package]
+name = "mazha-cloud-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "AGPL-3.0-or-later"
+description = "码札云空间同步服务端（实例发现、本地账号、知识库与多级文件夹 CRUD，C1）"
+
+[dependencies]
+# 复用冻结的云 API 模型：实例发现字段、角色枚举与幂等键只有一份定义。
+mazha-cloud-api = { path = "../mazha-cloud-api" }
+# 同步 PostgreSQL 客户端：服务端保持同步风格，核心 crate 不引入 async/GUI。
+postgres = { version = "0.19", features = ["with-serde_json-1"] }
+tiny_http = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+# 密码必须用带随机盐的慢哈希；token 是高熵随机值，只做 SHA-256 摘要落库。
+argon2 = "0.5"
+# OsRng 需要 rand_core 的 getrandom feature；与 password-hash 0.4 共用 0.6 版本。
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
+time = "0.3"
+
+[dev-dependencies]

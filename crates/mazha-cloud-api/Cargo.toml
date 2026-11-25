@@ -1,0 +1,20 @@
+[package]
+name = "mazha-cloud-api"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "AGPL-3.0-or-later"
+description = "码札云空间 API 模型与传输无关接口（CLOUD-SPEC，纯 Rust）"
+
+[dependencies]
+# 实体只做 serde 编解码，不绑定任何 HTTP / JSON 库之外的传输层
+serde = { version = "1", features = ["derive"] }
+# 与 mazha-core / mazha-crdt / mazha-store 保持同一主版本
+thiserror = "2"
+
+[dev-dependencies]
+# 仅用于模型 serde roundtrip 单测，不进入运行时依赖
+serde_json = "1"
+
+[lints]
+workspace = true
