@@ -1,0 +1,217 @@
+# 码札云空间接口契约（Cloud Spec）
+
+> 状态：**C0 契约冻结（2026-11-25）**。本文只冻结云空间的接口与数据契约，不含实现进度；按 `SPEC.md` §0，后续实现若改动本文接口，须先改 `SPEC.md` 与本契约。
+>
+> 关联决策：`SPEC.md` §14 D118–D131；其中 D131 修订 D122 的旧 wire 表述、D126 的「crate 保留」表述，并以编号更大的决策为准。变更记录见 `SPEC.md` §15（0.1.135）。
+>
+> 与规划文档的关系：[`CLOUD-SPACE-PLAN.md`](CLOUD-SPACE-PLAN.md) 是方向与规划正本（目标/非目标、关键流程、分期、风险、验收矩阵）；本文是它的接口冻结视图，不引入新决策。两者冲突时以规划正本与 `SPEC.md` §14 为准。
+>
+> 历史归档：[`SYNC-SPEC.md`](SYNC-SPEC.md) 与 [`SYNC-INTEGRATION-CHECKLIST.md`](SYNC-INTEGRATION-CHECKLIST.md)（E1–E8）已按 D131 归档，仅作历史参考，不再是契约或验收入口；旧同步模式整体舍弃，只保留 CRDT 帧与「不静默丢数据」的内容原则（见 §5）。
+>
+> 关联 ADR：[`ADR/cloud/`](ADR/cloud/) 下 ADR-001–ADR-006 记录本契约的六项架构取舍。
+
+---
+
+## 0. 契约口径
+
+- 「必须」表示 C0 冻结的硬约束；「可选」表示规划中明确允许的实现分支（SSE、S3、密码、SQLite 自测）；未列出的行为不构成本契约承诺。
+- 本文的 API 路径与字段名沿用 [`CLOUD-SPACE-PLAN.md`](CLOUD-SPACE-PLAN.md) §4–§5；规划未给出子路径的设备授权按 `auth` 命名空间收敛，语义不得改变。
+- 客户端只做 UI 禁用与可读性提示；**权限与配额必须由服务端强制**（D123 / 规划 §5.2）。
+
+---
+
+## 1. 范围与目标 / 非目标
+
+### 1.1 目标（沿用规划 §2.1 G1–G10，不另立目标）
+
+| 编号 | 目标 |
+| --- | --- |
+| G1 | 仅 Cloud 模式下，知识库 / 文档 / 分享以服务端为唯一真相，不依赖任何客户端在线。 |
+| G2 | 多级知识库树：建库、改名、排序、删除；库内多级文件夹与文档 CRUD；路径变化不破坏身份与链接。 |
+| G3 | 导入：本地单文件、文件夹、zip 上云；保留 CJK/CRLF、front-matter、wiki-link，附件上传并改写地址。 |
+| G4 | 导出：单文档 Markdown 与既有四格式；整库 zip（目录结构 + 附件），可重新导入（roundtrip）。 |
+| G5 | 文档级实时只读分享；撤销、过期、可选密码；不做整库、不做固定版本。 |
+| G6 | 多端登录同一本地账号同读；本地缓存与离线编辑经 CRDT 收敛。 |
+| G7 | 免费自部署与收费官方托管双交付形态，运行同一套代码与数据格式，可完整导出迁出。 |
+| G8 | Local-only 一等模式：行为等同「开发同步功能之前的版本」，零云请求、零云/同步线程、零云状态文件。 |
+| G9 | 显式模式切换：主动配置实例并登录才进入 Cloud；首次绑定本地目录三选一，绝不静默覆盖。 |
+| G10 | 旧同步模式功能整体清零（D131），仓库中不再有可运行的旧同步模式。 |
+
+### 1.2 非目标（沿用规划 §2.2 N1–N10）
+
+N1 实时多人光标/选区协作；N2 组织/团队/审批流；N3 首版云端在线编辑器（Web 只做文档只读分享页）；N4 端到端加密；N5 免费官方托管；N6 旧同步任何残留；N7 整库分享；N8 SQLite 默认；N9 OIDC / 企业 IdP；N10 固定版本分享。
+
+---
+
+## 2. 术语与数据模型
+
+### 2.1 运行模式与实体总览
+
+`RunMode::{LocalOnly, Cloud}`：无 `cloud_server_url` 即 Local-only；配置实例并登录后进入 Cloud（规划 §1 / D118）。`Instance` 是一次部署（一个域名 / 一个 Postgres 数据库），既可是用户免费自部署，也可是收费官方托管。
+
+下表字段与不变量取自规划 §4；「关键不变量」列是冻结的校验口径。
+
+| 实体 | 关键字段 | 关键不变量 |
+| --- | --- | --- |
+| `InstanceConfig` | `version`、`content_protocol:"mazha-cloud/1"`、`capabilities`、`registration_enabled`、`max_upload_bytes`、`hosted:bool` | 由 `/api/v1/instance` 返回；`hosted` 只用于展示，**不改变功能与数据格式**；版本/能力不兼容须给可读错误。 |
+| `LocalAccount` | `user_id`、用户名、密码哈希、创建时间、状态 | 首个账号为管理员；实例内本地账号，不接 OIDC（D130）。 |
+| `Credential` | `token_hash`、类型（`pat`/`session`/`device`）、`scopes`、过期时间 | token 不明文落库；桌面只存系统密钥链/环境变量，不写设置文件；服务端只存哈希。 |
+| `CloudSpace` | `space_owner`、存储用量、默认配额 | 账号级存储根；账号下可建多个知识库。 |
+| `KnowledgeBase` | `space_id`、`slug`（URL 用）、名称、简介、图标、可见性（`private`/`unlisted`/`public`）、排序、归档标记 | 角色 `owner`/`editor`/`reader` 由服务端强制；**可见性不等于整库分享**，不生成整库链接。 |
+| `Folder` | `folder_id`、`space_id`、`parent_id`、名称、排序 | **多级**层级；移动时校验 `parent` 不在自身子树，防环；文档路径变化不影响 `doc_uuid`。 |
+| `Document` | `doc_uuid`、`space_id`、`folder_id`、标题、`aliases`、`head`（内容帧引用）、`revision`、`deleted_at`、排序 | `doc_uuid` 恒定；标题/别名/路径可变；改名不得实现为「删旧建新」（D120）。 |
+| `DocBody` | `doc_uuid`、Yjs v1 全量/增量帧、`etag` | 服务端用 `mazha-crdt` 两阶段校验后合并，不盲中继；不沿用旧 `MZS0` 九消息。 |
+| `Revision` | `revision_id`、`doc_uuid`、快照帧、作者、时间、摘要 | **仅历史/回滚**；分享一律实时，不提供按 revision 生成链接（D129）。 |
+| `Asset` | `asset_hash`、`space_id`、MIME、字节数、引用计数 | 内容哈希去重，URL 稳定；删除文档不立即删除仍被引用的附件。 |
+| `ShareLink` | `token_hash`、**`doc_uuid`（唯一目标类型）**、权限 `view`、密码哈希、`expires_at`、`revoked_at`、浏览数、创建者 | token 高熵 ≥ 128 bit；不含 `space_id` 目标；每次请求查库取最新正文；撤销/过期即时失效。 |
+| `AuditLog` | 时间、操作者、动作、目标 ID、IP/UA | 供自部署管理员排查误删/泄露；**不记录 token / 凭据**。 |
+| `Trash` | 原实体快照、删除者、计划清理时间 | 软删除 → 恢复 → 到期彻底清理，保留期可配；恢复保留 `doc_uuid` 与分享链接。 |
+
+### 2.2 内容 / 元数据分层
+
+- **正文**：Yjs v1 更新帧（继续 CRDT，支持离线合并与多端收敛），存于 `DocBody`，`bytea`（规划 §4 / §8）；服务端校验后合并。
+- **元数据 / 权限 / 分享**：普通 REST JSON；绝不把权限、标题、分享 token 塞进 Y.Text（延续 `SPEC.md` §6.5）。
+- **本地文件身份**：Local-only 下本地 `.md` 仍以工作区相对路径为标识；`DocUuid` 只用于云侧，两者互不迁移（D120）。`cloud-map.bin` 与离线 outbox 是 Cloud 模式的新状态文件（D131）。
+
+---
+
+## 3. 双模式门控契约
+
+1. 启动读 `settings.json`；`cloud_server_url` 为空 → `RunMode::LocalOnly`。
+2. Local-only **必须**：不构造云客户端与云本地编排；不请求 `/api/v1/instance`；不启动同步/订阅/云线程；不读密钥链与 token；不写 `.mazha/sync-state.bin` / `.mazha/cloud-map.bin`；不显示云空间入口、同步状态、「立即同步」、冲突/快照横幅；没有登录、上云分享、云配置提示。状态栏仅保留文件/行数/光标/导出提示（规划 §6.1 / §7 / D118）。
+3. 配置 `cloud_server_url` 但未登录 → 只显示「登录云空间」入口，**不进入半云态、不回退为伪同步状态**（D118 / 规划 §6.1）。
+4. `settings.json` 中残留的旧 `sync_server_url` / 工作区 ID / 设备 ID / 旧 token 字段一律**忽略**：不迁移、不提示、不报错、不连接（D126 / D131 / L5）。
+5. **D117 的 `validate_sync_inputs` / `initial_sync_phase` 不存在**（D131 修订 D118 中「只在 Cloud 模式调用」的早期表述）；Cloud 模式使用新的云配置校验。不读不迁 `*.ws` 与 `*.mazha/sync-state.bin`（规划 §7 / §8）。
+
+---
+
+## 4. API 端点与分层
+
+本节冻结路径、语义与错误映射；未列出的响应字段以规划 §4 的实体字段为准。
+
+### 4.1 发现、账号与设备授权
+
+| 方法 | 路径 | 语义 |
+| --- | --- | --- |
+| `GET` | `/api/v1/instance` | 返回 `version`、`content_protocol:"mazha-cloud/1"`、`capabilities`、`registration_enabled`、`max_upload_bytes`、`hosted:bool`；客户端进入 Cloud 前先请求，不兼容给可读错误。 |
+| `POST` | `/api/v1/auth/register` | 本地用户名/密码注册，受 `registration_enabled` 控制；首用户为管理员。 |
+| `POST` | `/api/v1/auth/login` | 本地账号登录，换取会话/凭据。 |
+| `POST` | `/api/v1/auth/logout` | 注销当前凭据。 |
+| `POST` | `/api/v1/auth/device/code` | 设备授权码：桌面显示短码与授权地址。 |
+| `POST` | `/api/v1/auth/device/token` | 用户在浏览器以本地账号登录并确认后，客户端用短码换 `device` token 并存系统密钥链。 |
+
+`PAT` 供脚本/CLI；**不保留旧 Bearer 工作区 token**，不接 OIDC（D130 / D131）。
+
+### 4.2 知识库 / 文件夹 / 文档 / 搜索 / 导入导出
+
+| 方法 | 路径 | 语义 |
+| --- | --- | --- |
+| `GET/POST/PATCH/DELETE` | `/api/v1/spaces` | 知识库 CRUD；列表带调用者 `role`。 |
+| `GET/POST/PATCH/DELETE` | `/api/v1/spaces/{id}/folders` | 多级文件夹树；移动防环、排序。 |
+| `GET/POST/PATCH` | `/api/v1/spaces/{id}/docs` | 文档元数据、移动、排序。 |
+| `DELETE` | `/api/v1/docs/{uuid}` | 软删除 → `Trash`。 |
+| `GET` | `/api/v1/docs/{uuid}/revisions` | 历史快照（**不用于分享**）。 |
+| `POST` | `/api/v1/docs/{uuid}/revisions/{id}/restore` | 历史回滚。 |
+| `GET` | `/api/v1/search?q=&space=&scope=` | 全文搜索，结果按权限过滤。 |
+| `POST` | `/api/v1/import` | 单文件 / 文件夹 / zip；先 dry-run 再上传正文与附件。 |
+| `GET` | `/api/v1/docs/{uuid}/export?format=` | 单文档 `md`/`html`/`pdf`/`docx`/`epub`。 |
+| `GET` | `/api/v1/spaces/{id}/export` | 整库 zip（目录结构 + 附件 + `manifest.json`），可再导入。 |
+
+### 4.3 内容 / 分享 / 运维
+
+| 方法 | 路径 | 语义 |
+| --- | --- | --- |
+| `GET` | `/api/v1/docs/{uuid}/content?since=<state-vector>` | 取服务端当前状态向量/快照与缺失的 Yjs 更新帧，详见 §5。 |
+| `POST` | `/api/v1/docs/{uuid}/content` | 提交 Yjs 更新帧 + `Idempotency-Key`，服务端校验后合并。 |
+| `GET` | `/api/v1/docs/{uuid}/events`（可选） | SSE 变更通知；只是「请刷新」提示，不是合并指令。 |
+| `POST/GET/DELETE` | `/api/v1/docs/{uuid}/shares` | 仅文档级实时分享的创建/列举/撤销，详见 §6。 |
+| `GET` | `/s/{token}` | 文档实时只读分享页（HTML），严格只读渲染。 |
+| `GET` | `/assets/*` | 附件访问（FS/S3 由存储层决定）。 |
+| `GET` | `/healthz` | 健康检查。 |
+| `GET` | `/metrics` | 可观测指标（无 token / 凭据）。 |
+
+**旧路由全部不存在**：`/sync/v0/{hello,pull,push,snapshot,subscribe}`（D131）。
+
+### 4.4 写接口与错误映射
+
+- 所有写接口（`POST`/`PATCH`/`DELETE`）必须携带 `Idempotency-Key`，重试安全（规划 §5.2）。
+- 错误码固定映射：
+
+| HTTP | 语义 |
+| --- | --- |
+| `400` | 参数错误 / 坏帧。 |
+| `401` | 未认证。 |
+| `403` | 权限不足，**不泄露资源是否存在**。 |
+| `404` | 不存在（含已撤销/过期的分享 token 对应页）。 |
+| `409` | 冲突 / 过期 revision。 |
+| `413` | 超出配额或附件大小上限。 |
+| `429` | 限流。 |
+
+- 角色（编辑/导出/分享/删除）由**服务端**按 `owner`/`editor`/`reader` 强制；桌面与移动端只做 UI 禁用，不作为安全边界（D123）。
+
+---
+
+## 5. 云内容协议（新协议，不复用旧同步 wire）
+
+1. `GET /api/v1/docs/{uuid}/content?since=<state-vector>`：返回服务端当前状态向量/快照与缺失的 Yjs v1 更新帧；客户端用 `mazha-crdt` 合并。
+2. `POST /api/v1/docs/{uuid}/content`：提交 Yjs v1 更新帧 + `Idempotency-Key`；服务端用 `mazha-crdt` **两阶段校验**后合并；**坏帧整批拒绝、零改动**，不盲中继。
+3. 离线编辑进入 `mazha-cloud-local` 的**新 outbox**（不写 `.mazha/sync-state.bin`），联网后推送；冲突/覆盖须显式确认，交互按云模式重做，不复用 D104 横幅与旧状态文件（规划 §5.3 / §6.8）。**不静默丢数据**是硬原则。
+4. `GET /api/v1/docs/{uuid}/events`（可选 SSE）：只提示刷新，收到后重新拉内容；不把通知当合并指令。
+5. 首次把本地目录绑定到云知识库时必须让用户选「导入本地 / 采用云端 / 保留副本」，绝不静默覆盖（G9）。
+6. **明确删除项（D122 经 D131 修订，D126）**：不沿用 `MZS0` wire、九种消息、`/sync/v0/*` 旧路由、工作区 ID / 设备 ID、服务端游标、墓碑中继与 GC、旧快照确认路径、旧 token 语义；不读不迁 `*.ws` 与 `*.mazha/sync-state.bin`。只保留 Yjs v1 帧、坏帧两阶段校验与「不静默丢数据」原则（见 ADR-006）。
+
+---
+
+## 6. 分享契约（仅文档级、实时、只读）
+
+1. 目标类型只有 `doc_uuid`；`ShareLink` **不含 `space_id` 目标**；不做整库分享，不做固定 revision 分享（D124 / D129 / N7 / N10）。
+2. token 高熵 ≥ 128 bit，服务端只存哈希；权限固定 `view`；密码可选；支持有效期与撤销。
+3. **实时语义**：每次请求 `/s/{token}` 都从服务端读取该 `doc_uuid` 的当前合并结果。任一端保存并**成功同步到云端**后，访客下一次请求即显示最新内容；**离线尚未同步的本地保存不会即时反映**，需在产品文案中说明。
+4. 撤销/过期后即时失效（缓存页返回 `404`/`410`）；分享页设 `unlisted`（有 token 才能访问，不进搜索/枚举）、短缓存与 `noindex`。
+5. 渲染由 `mazha-md` + `mazha-export::to_html` + `Theme` 生成 HTML；**禁止脚本、严格 CSP、链接 `rel=noopener`**；D56 标签白名单是基础，不等同于完整转义策略（规划 §5.4）。
+6. 知识库 `public` 可见性只影响成员与公开列举，不生成整库或固定 revision 链接；恢复 `Trash` 中的文档保留原分享链接。
+
+---
+
+## 7. 存储、部署与交付边界
+
+| 项 | 冻结口径 |
+| --- | --- |
+| 数据库 | `CloudStore` trait：`PostgresStore` **默认**（正文帧 `bytea`，搜索/FTS 与审计走索引）；`SqliteStore` **仅供本地开发自测**，不进部署主路径（D125 / N8）。 |
+| schema | 迁移**只增不删**；`mzctl migrate` 管理版本；旧客户端至少兼容两个 API 版本；实例发现接口声明能力（规划 §8）。 |
+| 附件 | `AssetStore` trait：`FsAssets` 默认（`data/assets/`），`S3Assets` 可选；不把附件塞进数据库大字段；按哈希去重并维护引用计数。 |
+| 运维命令 | `mzctl init` / `migrate` / `import-local --from <目录> --to <知识库>` / `backup` / `restore`；**没有** `mzctl migrate-sync`，不读旧 `*.ws`。 |
+| 交付形态 | 单二进制 + `docker-compose.yml`；连接串等配置走环境变量；TLS 由反代终结；`/healthz`、`/metrics`（无 token）、结构化日志。 |
+| 免费自部署 | 代码 AGPL-3.0 开源，任何人可自行部署、修改、长期使用，**不收软件费用**；用户自担服务器、备份、升级与安全；须文档写明「定期备份 Postgres + assets」。 |
+| 收费官方托管 | 项目方运营的公网实例，按需付费免运维；与自部署**同一套代码与数据格式、同一功能**，必须提供完整导出（文档 + 附件 + `manifest.json`）以便随时迁出（D128）。定价、SLA、区域与隐私政策留 C8（Q9），**不做功能差异**（Q10）。 |
+
+---
+
+## 8. 验收口径
+
+验收不在本文重复定义，统一以 [`CLOUD-SPACE-PLAN.md`](CLOUD-SPACE-PLAN.md) §10 为准：
+
+- Local-only **L1–L7**（零云活动、无旧同步残留、与同步前逐字节一致、残留旧配置被忽略、配置后才出现登录入口）。
+- Cloud **C1–C15**（发现协商、本地账号与设备授权、多级文件夹、多端同读、导入导出 roundtrip、实时分享、附件、中文搜索、历史与回收站、离线收敛、自部署迁移、4xx 诊断、托管/自部署同代码可迁出）。
+- 工程门禁沿用 `AGENTS.md` 与规划 §10.2；本文不改变测试编号与判定。
+
+---
+
+## 9. 决策索引（D118–D131，供追溯）
+
+| 决策 | 本契约落点 |
+| --- | --- |
+| D118 双模式 | §1 / §3 |
+| D119 Cloud 为真相 | §1 / §2 |
+| D120 云文档稳定 ID | §2 / ADR-001 |
+| D121 多级知识库树 | §2 / §4.2 |
+| D122 内容/元数据分层 | §2.2 / §5（旧 wire 表述由 D131 修订） |
+| D123 身份与权限 | §4.1 / §4.4 |
+| D124 分享仅文档级 | §6 |
+| D125 存储与部署默认 | §7 |
+| D126 旧同步不保留 / 无迁移 | §3 / §5 |
+| D127 双清单测试基线 | §8 |
+| D128 收费托管 + 免费自部署 | §7 |
+| D129 分享实时 | §6 |
+| D130 本地账号 | §4.1 |
+| D131 同步彻底舍弃 | §0 / §3 / §5 / §6 / §8 |
