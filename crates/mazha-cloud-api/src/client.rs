@@ -17,6 +17,7 @@ use crate::model::{
     Credential, DocBody, Document, Folder, InstanceConfig, KnowledgeBase, LocalAccount, Revision,
     ShareLink, Visibility,
 };
+use crate::shares::CreatedShare;
 
 /// 本地账号注册请求（`POST /api/v1/auth/register`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -470,14 +471,18 @@ pub trait CloudClient {
 
     /// 创建文档级实时只读分享（`POST /api/v1/docs/{uuid}/shares`）。
     ///
+    /// 返回的 [`CreatedShare::token`] 是明文 token **唯一**出现处：调用方必须
+    /// 立即保存，[`CloudClient::list_shares`] 与 [`CloudClient::revoke_share`]
+    /// 只使用 `token_hash`，服务端不会再次返回明文。
+    ///
     /// # Errors
-    /// 角色不足返回 `Forbidden`，目标不是文档时返回 `BadRequest`。
+    /// 角色不足返回 `Forbidden`，目标不是文档或可选字段不合法返回 `BadRequest`。
     fn create_share(
         &self,
         doc_uuid: &DocUuid,
         req: &CreateShareRequest,
         key: &IdempotencyKey,
-    ) -> Result<ShareLink, CloudApiError>;
+    ) -> Result<CreatedShare, CloudApiError>;
 
     /// 列举文档的分享链接（`GET /api/v1/docs/{uuid}/shares`）。
     ///

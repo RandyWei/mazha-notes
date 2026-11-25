@@ -11,6 +11,8 @@
 //! - [`store`]：同步 `CloudStore` trait 与 `InMemoryCloudStore`；`PgStore` 为默认后端。
 //! - [`assets`]：附件字节的 `AssetStore` 后端（文件系统 / 内存），元数据仍在 `CloudStore`。
 //! - [`http`]：与 socket 解耦的路由分发 `handle_request` 与 tiny_http 启动器。
+//! - [`share_page`]：文档分享只读页渲染与无状态密码 cookie 校验；页面无脚本、
+//!   严格 CSP，正文先经白名单净化再输出（D134）。
 
 // 纯数据路由与状态机较长，拆成小函数后仍会触发 pedantic 的行数/文档类提示；
 // 这些提示不影响契约实现，按 crate 统一收敛，其它 lint 继续按工作区 -D warnings 执行。
@@ -24,4 +26,5 @@ pub mod error;
 pub mod http;
 pub mod model;
 pub mod pg;
+pub mod share_page;
 pub mod store;

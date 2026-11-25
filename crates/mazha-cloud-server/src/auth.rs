@@ -49,6 +49,37 @@ pub fn hash_token(token: &str) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// 生成 32 字节 `OsRng` 随机值的 64 位小写十六进制编码。
+///
+/// 只供分享 token 与 cookie MAC 密钥使用：两者都是高熵随机值，十六进制编码后
+/// URL 安全且熵为 256 bit，满足 `ShareToken::new` 的长度与熵约束。明文不得写库、
+/// 不得进日志；入库前必须先做 SHA-256 摘要（cookie 密钥则只留在进程内存中）。
+fn new_random_hex() -> String {
+    let mut bytes = [0_u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let mut encoded = String::with_capacity(64);
+    for byte in bytes {
+        encoded.push_str(&format!("{byte:02x}"));
+    }
+    encoded
+}
+
+/// 生成分享链接明文 token：32 字节随机数 → 64 位小写十六进制（URL 安全）。
+///
+/// token 明文只在创建响应里出现一次；服务端只存 `hash_share_token(token)` 的结果，
+/// 审计与日志一律不得记录明文。绝密性来自随机性，不依赖调用方保密 URL 以外的信息。
+pub fn new_share_token() -> String {
+    new_random_hex()
+}
+
+/// 生成分享密码 cookie 的 MAC 密钥（进程内随机）。
+///
+/// 同样只使用 32 字节 `OsRng` 随机值；密钥仅驻留进程内存，不写库、不写设置文件、
+/// 不写日志。缺省进程内随机会在重启后使旧 cookie 失效，这是契约接受的安全取舍。
+pub fn new_share_secret() -> String {
+    new_random_hex()
+}
+
 /// 设备短码归一化：去空白并统一大写，避免输入格式差异导致换票失败。
 pub fn normalize_code(code: &str) -> String {
     code.trim().to_ascii_uppercase()
@@ -91,8 +122,8 @@ pub fn issue_credential(
 #[cfg(test)]
 mod tests {
     use super::{
-        hash_password, hash_token, issue_credential, new_device_code, normalize_code,
-        verify_password,
+        hash_password, hash_token, issue_credential, new_device_code, new_share_secret,
+        new_share_token, normalize_code, verify_password,
     };
     use crate::model::CredentialKind;
 
@@ -134,6 +165,24 @@ mod tests {
         assert_ne!(issued.credential.token_hash, issued.token);
         assert!(!issued.credential.token_hash.contains(&issued.token));
         assert!(issued.credential.expires_at.is_some());
+    }
+
+    /// 分享 token 与 cookie 密钥都是 64 位小写十六进制，且两次生成互不相同。
+    #[test]
+    fn share_token_and_secret_are_url_safe_and_high_entropy() {
+        let token = new_share_token();
+        let secret = new_share_secret();
+        for value in [&token, &secret] {
+            assert_eq!(value.len(), 64);
+            assert!(
+                value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            );
+        }
+        assert_ne!(token, new_share_token());
+        assert_ne!(secret, new_share_secret());
+        assert!(!token.contains(&secret));
     }
 
     /// 设备短码为 6 位数字，输入空白/大小写可归一。

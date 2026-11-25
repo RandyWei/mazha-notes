@@ -5,11 +5,12 @@
 //! 客户端 UI 禁用不是安全边界（D123）。
 
 use mazha_cloud_api::{
-    Asset as ApiAsset, CONTENT_PROTOCOL, ContentUpdate, DocBody, DocUuid, ExportFormat,
-    IdempotencyKey, ImportConflict, ImportPlanResponse, ImportRequest, ImportResult,
-    MANIFEST_VERSION, ManifestAsset, ManifestDocument, PlannedAsset, PlannedDocument, SpaceId,
-    SpaceManifest, content_etag, decode_import_bytes, decode_state_vector_param,
-    validate_content_frames, validate_state_vector,
+    Asset as ApiAsset, CONTENT_PROTOCOL, ContentUpdate, CreateShareRequest, CreatedShare, DocBody,
+    DocUuid, ExportFormat, IdempotencyKey, ImportConflict, ImportPlanResponse, ImportRequest,
+    ImportResult, MANIFEST_VERSION, ManifestAsset, ManifestDocument, PlannedAsset, PlannedDocument,
+    ShareLink, SharePermission, ShareToken, SpaceId, SpaceManifest, UserId, content_etag,
+    decode_import_bytes, decode_state_vector_param, hash_share_token, validate_content_frames,
+    validate_share_request, validate_state_vector,
 };
 use mazha_cloud_import::{
     ImportAction, ImportError, ImportFile, ImportPlanData, MANIFEST_FILE_NAME, PlannedAction,
@@ -24,13 +25,18 @@ use tiny_http::{Header, Response, Server};
 
 use crate::assets::{AssetStore, FsAssets, MemoryAssets};
 use crate::auth::{
-    hash_password, hash_token, issue_credential, new_device_code, normalize_code, verify_password,
+    hash_password, hash_token, issue_credential, new_device_code, new_share_token, normalize_code,
+    verify_password,
 };
 use crate::config::Config;
 use crate::error::{CloudError, Result};
 use crate::model::{
     AccountStatus, AuditEntry, CredentialKind, Document, Folder, InstanceInfo, KnowledgeBase,
     SpaceRole, TrashEntry, Visibility, new_id, now_secs,
+};
+use crate::share_page::{
+    SHARE_CSP, password_cookie_matches, password_cookie_value, render_gone_page,
+    render_password_form, render_share_page,
 };
 use crate::store::CloudStore;
 
@@ -51,6 +57,9 @@ const CAPABILITIES: &[&str] = &[
 const DEVICE_CODE_TTL_SECONDS: i64 = 600;
 const SESSION_TTL_SECONDS: i64 = 30 * 24 * 3600;
 const TRASH_RETENTION_SECONDS: i64 = 30 * 24 * 3600;
+/// 浏览器保存密码 cookie 的最大秒数（30 天）。服务端每次请求都会重算 MAC，
+/// 撤销、过期或改密即时失效，这个值只是让浏览器不必无限期保留 cookie。
+const SHARE_COOKIE_MAX_AGE: i64 = 30 * 24 * 3600;
 
 /// 与传输层解耦的 HTTP 请求；路径、查询串、头、正文都是普通数据。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -435,6 +444,16 @@ fn is_write(method: &str) -> bool {
     matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
 }
 
+/// 公开分享页的密码提交（`POST /s/{token}`）豁免幂等键。
+///
+/// 访客没有云账号也拿不到 Authorization，浏览器原生表单提交不会携带
+/// `Idempotency-Key`；该路由只读文档正文并返回一个无状态签名 cookie，重复提交天然
+/// 幂等。若强行套用统一幂等缓存，还会把 HTML 页面按 JSON 响应回放（Content-Type 与
+/// Set-Cookie 都丢失），因此这里按路径豁免，其余写操作口径不变。
+fn is_public_share_submit(request: &HttpRequest) -> bool {
+    request.method.eq_ignore_ascii_case("POST") && matches!(request.segments().as_slice(), ["s", _])
+}
+
 /// 幂等身份：优先认证用户，注册/登录用 body.username，其余为匿名。
 fn idempotency_identity(request: &HttpRequest, context: &RequestContext<'_>) -> String {
     if let Ok(auth) = authenticate(request, context) {
@@ -450,7 +469,8 @@ fn idempotency_identity(request: &HttpRequest, context: &RequestContext<'_>) -> 
 
 /// 统一入口：校验幂等键 → 回放或分发 → 保存成功响应。
 pub fn handle_request(request: &HttpRequest, context: &RequestContext<'_>) -> HttpResponse {
-    let write = is_write(&request.method);
+    // 分享密码提交是匿名浏览器表单，豁免幂等键与响应回放（详见函数注释）。
+    let write = is_write(&request.method) && !is_public_share_submit(request);
     let key: Option<IdempotencyKey> = if write {
         let Some(raw) = request.header("idempotency-key") else {
             return HttpResponse::error(&CloudError::BadRequest(
@@ -555,6 +575,11 @@ fn dispatch(request: &HttpRequest, context: &RequestContext<'_>) -> HttpResponse
         ("POST", ["api", "v1", "import"]) => import_space(request, context),
         ("GET", ["api", "v1", "docs", uuid, "export"]) => export_document(request, context, uuid),
         ("GET", ["api", "v1", "spaces", id, "export"]) => export_space(request, context, id),
+        ("POST", ["api", "v1", "docs", uuid, "shares"]) => create_share(request, context, uuid),
+        ("GET", ["api", "v1", "docs", uuid, "shares"]) => list_shares(request, context, uuid),
+        ("DELETE", ["api", "v1", "docs", uuid, "shares"]) => revoke_share(request, context, uuid),
+        ("GET", ["s", token]) => serve_share(request, context, token),
+        ("POST", ["s", token]) => serve_share(request, context, token),
         ("GET", ["assets", hash]) => get_asset(request, context, hash),
         ("GET", ["api", "v1", "search"]) => search(request, context),
         ("GET", ["metrics"]) => Ok(HttpResponse::text(200, "mazha_cloud_up 1\n")),
@@ -2174,6 +2199,245 @@ fn get_asset(
     Ok(HttpResponse::bytes(200, &asset.mime_type, bytes))
 }
 
+/// 管理分享前统一做鉴权、文档存在性与空间角色校验。
+///
+/// 分享路由路径里没有 `space_id`，必须从文档元数据反查所属空间，不能相信请求体。
+/// 已软删除的文档不再允许管理分享（恢复后链接本身仍有效，见下）。
+fn authorize_share_document(
+    request: &HttpRequest,
+    context: &RequestContext<'_>,
+    uuid: &str,
+    required: SpaceRole,
+) -> Result<(Authenticated, Document)> {
+    let auth = authenticate(request, context)?;
+    let document = context
+        .store
+        .document_by_uuid(uuid)?
+        .filter(|document| document.deleted_at.is_none())
+        .ok_or(CloudError::NotFound)?;
+    require_role(context, &auth.user.user_id, &document.space_id, required)?;
+    Ok((auth, document))
+}
+
+/// 创建文档分享：明文 token 只在此响应出现一次，库里只有 SHA-256 摘要。
+fn create_share(
+    request: &HttpRequest,
+    context: &RequestContext<'_>,
+    uuid: &str,
+) -> Result<HttpResponse> {
+    let (auth, document) = authorize_share_document(request, context, uuid, SpaceRole::Editor)?;
+    // 空体按空对象处理：password/expires_at 都是可选项，缺省即无密码、不过期。
+    let payload: CreateShareRequest = serde_json::from_value(json_body(request)?)?;
+    let now = now_secs();
+    validate_share_request(&payload, now)?;
+    let token = new_share_token();
+    let token_hash = hash_share_token(&token);
+    let password_hash = payload.password.as_deref().map(hash_password).transpose()?;
+    let link = ShareLink {
+        token_hash: token_hash.clone(),
+        doc_uuid: DocUuid::new(uuid)?,
+        permission: SharePermission::View,
+        password_hash,
+        expires_at: payload.expires_at,
+        revoked_at: None,
+        view_count: 0,
+        created_by: UserId::new(auth.user.user_id.clone())?,
+    };
+    context.store.insert_share(&link)?;
+    // 审计只写文档 UUID：token 即使被误记进日志也会让分享链接直接失效。
+    write_audit(
+        context,
+        Some(&auth.user.user_id),
+        "share.create",
+        &document.doc_uuid,
+        request,
+    );
+    Ok(HttpResponse::json(
+        201,
+        &serde_json::to_value(CreatedShare { link, token })?,
+    ))
+}
+
+/// 列举文档分享：每条都清空密码哈希，且 ShareLink 本身从不包含明文 token。
+fn list_shares(
+    request: &HttpRequest,
+    context: &RequestContext<'_>,
+    uuid: &str,
+) -> Result<HttpResponse> {
+    let (_, document) = authorize_share_document(request, context, uuid, SpaceRole::Reader)?;
+    let shares = context
+        .store
+        .list_shares(&document.doc_uuid)?
+        .into_iter()
+        .map(|mut share| {
+            // 密码哈希属于凭据材料，列表接口既不需要展示也不应泄露给前端。
+            share.password_hash = None;
+            share
+        })
+        .collect::<Vec<_>>();
+    Ok(HttpResponse::json(
+        200,
+        &serde_json::json!({"shares": shares}),
+    ))
+}
+
+/// 撤销文档分享：只接受 token_hash，允许重复撤销（存储层保持首次撤销时间）。
+fn revoke_share(
+    request: &HttpRequest,
+    context: &RequestContext<'_>,
+    uuid: &str,
+) -> Result<HttpResponse> {
+    let (auth, document) = authorize_share_document(request, context, uuid, SpaceRole::Editor)?;
+    let token_hash = request
+        .query_param("token_hash")
+        .filter(|hash| !hash.is_empty())
+        .ok_or_else(|| CloudError::BadRequest("缺少 token_hash 参数".to_owned()))?;
+    context
+        .store
+        .revoke_share(&document.doc_uuid, &token_hash, now_secs())?;
+    write_audit(
+        context,
+        Some(&auth.user.user_id),
+        "share.revoke",
+        &document.doc_uuid,
+        request,
+    );
+    Ok(HttpResponse::json(
+        200,
+        &serde_json::json!({"revoked": true}),
+    ))
+}
+
+/// 所有分享 HTML 响应共用的安全头；响应头是主防线，页面内 `<meta>` 只是补充。
+fn share_html_response(status: u16, html: String) -> HttpResponse {
+    let mut response = HttpResponse::utf8_bytes(status, "text/html; charset=utf-8", html);
+    response
+        .headers
+        .push(("Content-Security-Policy".to_owned(), SHARE_CSP.to_owned()));
+    response
+        .headers
+        .push(("X-Robots-Tag".to_owned(), "noindex, nofollow".to_owned()));
+    response.headers.push((
+        "Cache-Control".to_owned(),
+        "private, no-store, max-age=0".to_owned(),
+    ));
+    response
+        .headers
+        .push(("Referrer-Policy".to_owned(), "no-referrer".to_owned()));
+    response
+        .headers
+        .push(("X-Content-Type-Options".to_owned(), "nosniff".to_owned()));
+    response
+}
+
+/// 已撤销/过期的分享返回 HTML 410 页而不是 JSON 错误，仍带同一套安全头。
+fn gone_share_response() -> HttpResponse {
+    share_html_response(410, render_gone_page())
+}
+
+/// 从 `Cookie` 头里取 `mz_share` 的值；只解析简单的 `name=value; ...` 形式。
+fn share_cookie_value(header: &str) -> Option<&str> {
+    header.split(';').find_map(|part| {
+        let (name, value) = part.trim().split_once('=')?;
+        (name == "mz_share").then_some(value.trim())
+    })
+}
+
+/// 读取 `application/x-www-form-urlencoded` 的一个字段。
+///
+/// 最小解码只处理 `%XX` 与 `+`（空格）：浏览器原生表单不会发送 multipart，也不声明
+/// charset 参数；不做 HTML 解析、不解释 `;`，避免把表单语法误当成密码内容。
+fn form_field(body: &[u8], field: &str) -> Option<String> {
+    let raw = std::str::from_utf8(body).ok()?;
+    raw.split('&').find_map(|part| {
+        let (name, value) = part.split_once('=').unwrap_or((part, ""));
+        (percent_decode(name) == field).then(|| percent_decode(value))
+    })
+}
+
+/// 成功渲染正文页：每次都重新读当前合并文本，不缓存、不绑定 revision。
+fn render_document_share(
+    context: &RequestContext<'_>,
+    document: &Document,
+    share: &ShareLink,
+    set_cookie: Option<String>,
+) -> Result<HttpResponse> {
+    let (frames, _) = stored_body(context.store, &document.doc_uuid)?;
+    let text = rebuild_doc(&frames)?.text();
+    let mut response = share_html_response(200, render_share_page(&document.title, &text));
+    if let Some(cookie) = set_cookie {
+        response.headers.push(("Set-Cookie".to_owned(), cookie));
+    }
+    // 只在真正展示正文时计数；密码表单和 410 页面不算一次浏览。
+    context.store.increment_share_view(&share.token_hash)?;
+    Ok(response)
+}
+
+/// 公开分享页 `GET/POST /s/{token}` 的公共流程。
+///
+/// 密码 cookie 无服务端会话：值为 `token_hash.SHA256(secret‖token_hash‖password_hash)`，
+/// 每次请求都用库里的当前哈希重算，撤销、过期、改密立即生效。
+fn serve_share(
+    request: &HttpRequest,
+    context: &RequestContext<'_>,
+    token: &str,
+) -> Result<HttpResponse> {
+    let share_token = ShareToken::new(token)?;
+    let token_hash = hash_share_token(share_token.as_str());
+    let now = now_secs();
+    let Some(share) = context.store.share_by_hash(&token_hash)? else {
+        // 未知 token 与失效链接分开：未知一律 404，不泄露曾经存在与否。
+        return Err(CloudError::NotFound);
+    };
+    if !share.is_active_at(now) {
+        return Ok(gone_share_response());
+    }
+    let Some(document) = context
+        .store
+        .document_by_uuid(share.doc_uuid.as_str())?
+        .filter(|document| document.deleted_at.is_none())
+    else {
+        return Ok(gone_share_response());
+    };
+
+    let secret = context.config.share_secret.as_bytes();
+    let cookie = request
+        .header("cookie")
+        .and_then(share_cookie_value)
+        .map(str::to_owned);
+    let password_hash = share.password_hash.as_deref();
+    let unlocked = match password_hash {
+        None => true,
+        Some(hash) => cookie
+            .as_deref()
+            .is_some_and(|value| password_cookie_matches(&share.token_hash, hash, secret, value)),
+    };
+    if unlocked {
+        return render_document_share(context, &document, &share, None);
+    }
+    if request.method.eq_ignore_ascii_case("POST") {
+        let supplied = form_field(&request.body, "password").unwrap_or_default();
+        if let Some(hash) = password_hash
+            && verify_password(&supplied, hash)
+        {
+            let value = password_cookie_value(&share.token_hash, hash, secret);
+            let cookie = format!(
+                "mz_share={value}; HttpOnly; SameSite=Strict; Path=/s/{}; Max-Age={SHARE_COOKIE_MAX_AGE}",
+                share_token.as_str()
+            );
+            return render_document_share(context, &document, &share, Some(cookie));
+        }
+        return Ok(share_html_response(
+            200,
+            render_password_form(share_token.as_str(), true),
+        ));
+    }
+    Ok(share_html_response(
+        200,
+        render_password_form(share_token.as_str(), false),
+    ))
+}
+
 /// 把解耦响应写回 tiny_http；请求体按配置上限截断，避免内存耗尽。
 pub fn serve(config: Config, store: Box<dyn CloudStore>) -> Result<()> {
     // 附件字节后端与元数据后端同源选择：内存模式整体可自测，生产模式落盘
@@ -2226,6 +2490,13 @@ pub fn serve(config: Config, store: Box<dyn CloudStore>) -> Result<()> {
         {
             tiny.add_header(header);
         }
+        // 分享页的 CSP / noindex / no-store 等头必须真正写回 socket，
+        // 只在 `HttpResponse.headers` 里存在而不发送等于没有安全边界。
+        for (name, value) in &response.headers {
+            if let Ok(header) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
+                tiny.add_header(header);
+            }
+        }
         if incoming.respond(tiny).is_err() {
             // 客户端提前断开无需中断服务，下一请求继续处理。
             continue;
@@ -2238,7 +2509,7 @@ pub fn serve(config: Config, store: Box<dyn CloudStore>) -> Result<()> {
 mod tests {
     use super::{Config, HttpRequest, HttpResponse, RequestContext, handle_request};
     use crate::assets::{AssetStore, MemoryAssets};
-    use crate::model::{SpaceRole, new_id};
+    use crate::model::{SpaceRole, new_id, now_secs};
     use crate::store::{CloudStore, InMemoryCloudStore};
     use mazha_cloud_api::{
         ConflictPolicy, ContentUpdate, DocBody, DocUuid, ExportFormat, ImportEntry,
@@ -4213,5 +4484,427 @@ mod tests {
             Some(&fixture.token),
         );
         assert_eq!(missing_asset.status, 404);
+    }
+
+    /// 分享测试夹具：拥有者 token、空间、带正文的文档与刚创建的分享 token。
+    struct ShareFixture {
+        /// 与路由共享的内存元数据存储。
+        store: InMemoryCloudStore,
+        /// 不依赖进程环境的配置。
+        config: Config,
+        /// 文档所有者的 session token。
+        token: String,
+        /// 文档所属空间。
+        space_id: String,
+        /// 被分享文档的 UUID。
+        uuid: String,
+        /// 创建响应中的明文 token。
+        share_token: String,
+        /// 落库的 token 摘要。
+        token_hash: String,
+    }
+
+    /// 分享页初始正文；正文里带有可唯一识别的旧标记。
+    const SHARE_BODY: &str = "# 分享标题\n\n正文甲：实时内容\n";
+
+    /// 构造带一篇有正文文档的分享夹具；password/expires_at 按需写入请求体。
+    fn share_fixture(slug: &str, password: Option<&str>, expires_at: Option<i64>) -> ShareFixture {
+        let source = import_fixture(slug);
+        let uuid = create_doc_with_body(
+            &source.store,
+            &source.config,
+            &source.token,
+            &source.space_id,
+            "分享测试.md",
+            SHARE_BODY,
+        );
+        let mut request = json!({});
+        if let Some(password) = password {
+            request["password"] = json!(password);
+        }
+        if let Some(expires_at) = expires_at {
+            request["expires_at"] = json!(expires_at);
+        }
+        let created = call_write(
+            &source.store,
+            &source.config,
+            "POST",
+            &format!("/api/v1/docs/{uuid}/shares"),
+            &fresh_key("share-create"),
+            Some(&source.token),
+            request,
+        );
+        assert_eq!(created.status, 201, "{}", created.body);
+        let body = created.body_json().unwrap();
+        ShareFixture {
+            store: source.store,
+            config: source.config,
+            token: source.token,
+            space_id: source.space_id,
+            uuid,
+            share_token: body["token"].as_str().unwrap().to_owned(),
+            token_hash: body["link"]["token_hash"].as_str().unwrap().to_owned(),
+        }
+    }
+
+    /// 发起不带 Idempotency-Key 的公开分享页请求（模拟浏览器表单/普通 GET）。
+    fn call_public(
+        store: &InMemoryCloudStore,
+        config: &Config,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> HttpResponse {
+        let request = HttpRequest::new(method, path, headers, body.as_bytes().to_vec());
+        with_test_assets(|assets| {
+            handle_request(
+                &request,
+                &RequestContext {
+                    config,
+                    store,
+                    assets,
+                },
+            )
+        })
+    }
+
+    /// 读取响应头，缺失时返回空串，便于逐项断言。
+    fn response_header<'a>(response: &'a HttpResponse, name: &str) -> &'a str {
+        response
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("")
+    }
+
+    /// 分享页（含密码表单与 410 页）必须带齐冻结的安全响应头。
+    fn assert_share_headers(response: &HttpResponse) {
+        assert_eq!(
+            response_header(response, "Content-Security-Policy"),
+            crate::share_page::SHARE_CSP
+        );
+        assert_eq!(
+            response_header(response, "X-Robots-Tag"),
+            "noindex, nofollow"
+        );
+        assert_eq!(
+            response_header(response, "Cache-Control"),
+            "private, no-store, max-age=0"
+        );
+        assert_eq!(response_header(response, "Referrer-Policy"), "no-referrer");
+        assert_eq!(
+            response_header(response, "X-Content-Type-Options"),
+            "nosniff"
+        );
+        assert_eq!(response.content_type, "text/html; charset=utf-8");
+    }
+
+    /// 从 Set-Cookie 头取出 `name=value` 部分，供后续请求回传。
+    fn share_cookie(response: &HttpResponse) -> String {
+        response_header(response, "Set-Cookie")
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// 把文档正文整体替换为新文本；用差量帧保证旧文本被删除而非拼接。
+    fn replace_body(fixture: &ShareFixture, text: &str) {
+        let (frames, _) = fixture
+            .store
+            .content_frames(&fixture.uuid)
+            .unwrap()
+            .unwrap();
+        let before = decode_frames(&frames);
+        let mut staged = before.fork();
+        let length = staged.text().chars().count();
+        staged.replace(0, length, text).expect("覆盖正文应成功");
+        let frame = staged
+            .encode_diff(&before.state_vector())
+            .expect("覆盖差量应可编码");
+        let update = ContentUpdate {
+            update_frames: vec![frame],
+            base_state_vector: None,
+        };
+        let response = call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &format!("/api/v1/docs/{}/content", fixture.uuid),
+            &fresh_key("share-body-update"),
+            Some(&fixture.token),
+            serde_json::to_value(update).unwrap(),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+    }
+
+    /// 创建响应是明文 token 唯一出现处；列举只含哈希与安全的分享元数据。
+    #[test]
+    fn share_create_returns_token_once_and_list_hides_secrets() {
+        let fixture = share_fixture("share-create", Some("口令-2026"), None);
+        assert_eq!(fixture.share_token.len(), 64);
+        assert!(
+            fixture
+                .share_token
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        );
+        assert_eq!(fixture.token_hash.len(), 64);
+        assert_ne!(fixture.token_hash, fixture.share_token);
+
+        let listed = call_read(
+            &fixture.store,
+            &fixture.config,
+            &format!("/api/v1/docs/{}/shares", fixture.uuid),
+            Some(&fixture.token),
+        );
+        assert_eq!(listed.status, 200, "{}", listed.body);
+        let body = listed.body_json().unwrap();
+        let shares = body["shares"].as_array().unwrap();
+        assert_eq!(shares.len(), 1);
+        assert_eq!(shares[0]["token_hash"], fixture.token_hash);
+        assert_eq!(shares[0]["permission"], "view");
+        assert_eq!(shares[0]["doc_uuid"], fixture.uuid);
+        assert!(shares[0]["password_hash"].is_null());
+        assert!(!listed.body.contains(&fixture.share_token));
+        assert!(!listed.body.contains("口令-2026"));
+
+        // 审计只记文档 UUID，不记明文 token 或密码。
+        let audit = serde_json::to_string(&fixture.store.list_audit(100).unwrap()).unwrap();
+        assert!(audit.contains("share.create"));
+        assert!(audit.contains(&fixture.uuid));
+        assert!(!audit.contains(&fixture.share_token));
+        assert!(!audit.contains("口令-2026"));
+
+        // 角色由服务端强制：Reader 可列举，不可创建或撤销分享。
+        let bob = register_and_login(&fixture.store, &fixture.config, "reader-bob");
+        let bob_id = fixture
+            .store
+            .user_by_username("reader-bob")
+            .unwrap()
+            .unwrap()
+            .user_id;
+        fixture
+            .store
+            .set_member_role(&fixture.space_id, &bob_id, SpaceRole::Reader)
+            .unwrap();
+        let path = format!("/api/v1/docs/{}/shares", fixture.uuid);
+        assert_eq!(
+            call_read(&fixture.store, &fixture.config, &path, Some(&bob)).status,
+            200
+        );
+        let reader_create = call_write(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &path,
+            &fresh_key("reader-share"),
+            Some(&bob),
+            json!({}),
+        );
+        assert_eq!(reader_create.status, 403);
+        let reader_revoke = call_write(
+            &fixture.store,
+            &fixture.config,
+            "DELETE",
+            &format!("{path}?token_hash={}", fixture.token_hash),
+            &fresh_key("reader-revoke"),
+            Some(&bob),
+            json!({}),
+        );
+        assert_eq!(reader_revoke.status, 403);
+
+        let missing_hash = call_write(
+            &fixture.store,
+            &fixture.config,
+            "DELETE",
+            &path,
+            &fresh_key("share-no-hash"),
+            Some(&fixture.token),
+            json!({}),
+        );
+        assert_eq!(missing_hash.status, 400);
+        assert!(
+            missing_hash.body_json().unwrap()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("token_hash")
+        );
+    }
+
+    /// 分享页每次读当前合并正文：更新后刷新即见新内容；未知 token 与不存在的入口按路由处理。
+    #[test]
+    fn share_page_is_live_and_has_security_headers() {
+        let fixture = share_fixture("share-live", None, None);
+        let path = format!("/s/{}", fixture.share_token);
+        let first = call_public(&fixture.store, &fixture.config, "GET", &path, &[], "");
+        assert_eq!(first.status, 200, "{}", first.body);
+        assert!(first.body.contains("正文甲：实时内容"));
+        assert!(first.body.contains("<h1>分享标题</h1>"));
+        assert!(!first.body.contains("<script"));
+        assert_share_headers(&first);
+
+        let updated = "# 分享标题\n\n正文乙：刷新后应立即可见\n";
+        replace_body(&fixture, updated);
+        let second = call_public(&fixture.store, &fixture.config, "GET", &path, &[], "");
+        assert_eq!(second.status, 200);
+        assert!(second.body.contains("正文乙：刷新后应立即可见"));
+        assert!(!second.body.contains("正文甲：实时内容"));
+        let share = fixture
+            .store
+            .share_by_hash(&fixture.token_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(share.view_count, 2, "成功访问才计入浏览量");
+
+        let unknown = call_public(
+            &fixture.store,
+            &fixture.config,
+            "GET",
+            &format!("/s/{}", "a".repeat(64)),
+            &[],
+            "",
+        );
+        assert_eq!(unknown.status, 404);
+        let malformed = call_public(&fixture.store, &fixture.config, "GET", "/s/short", &[], "");
+        assert_eq!(malformed.status, 400);
+
+        // 契约边界：没有整库分享，也没有按 revision 固定内容的分享入口。
+        for path in [
+            format!("/api/v1/spaces/{}/shares", fixture.space_id),
+            format!("/api/v1/docs/{}/revisions/1/shares", fixture.uuid),
+            format!("/api/v1/spaces/{}/shares?revision=1", fixture.space_id),
+        ] {
+            let response = call_read(&fixture.store, &fixture.config, &path, Some(&fixture.token));
+            assert_eq!(response.status, 404, "不应存在的路由：{path}");
+        }
+    }
+
+    /// 密码分享：无 cookie 显示表单，POST 明文密码校验后写安全 cookie，回传后显示正文。
+    #[test]
+    fn password_share_uses_form_and_stateless_cookie() {
+        let fixture = share_fixture("share-password", Some("口令-2026"), None);
+        let path = format!("/s/{}", fixture.share_token);
+        let form = call_public(&fixture.store, &fixture.config, "GET", &path, &[], "");
+        assert_eq!(form.status, 200);
+        assert!(form.body.contains("输入分享密码"));
+        assert!(form.body.contains("name=\"password\""));
+        assert!(!form.body.contains("正文甲：实时内容"));
+        assert_share_headers(&form);
+
+        let bad = call_public(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &path,
+            &[],
+            "password=%E9%94%99%E8%AF%AF",
+        );
+        assert_eq!(bad.status, 200, "匿名表单提交必须豁免幂等键");
+        assert!(bad.body.contains("密码错误，请重试"));
+
+        let good = call_public(
+            &fixture.store,
+            &fixture.config,
+            "POST",
+            &path,
+            &[],
+            "password=%E5%8F%A3%E4%BB%A4-2026",
+        );
+        assert_eq!(good.status, 200, "{}", good.body);
+        assert!(good.body.contains("正文甲：实时内容"));
+        let cookie = share_cookie(&good);
+        let set_cookie = response_header(&good, "Set-Cookie");
+        assert!(cookie.starts_with("mz_share="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains(&format!("Path=/s/{}", fixture.share_token)));
+        assert!(set_cookie.contains("Max-Age="));
+        assert_share_headers(&good);
+
+        let unlocked = call_public(
+            &fixture.store,
+            &fixture.config,
+            "GET",
+            &path,
+            &[("Cookie", &cookie)],
+            "",
+        );
+        assert_eq!(unlocked.status, 200);
+        assert!(unlocked.body.contains("正文甲：实时内容"));
+        assert_eq!(
+            fixture
+                .store
+                .share_by_hash(&fixture.token_hash)
+                .unwrap()
+                .unwrap()
+                .view_count,
+            2,
+            "只有成功展示正文的两次请求计数"
+        );
+
+        // 伪造 cookie 不通过；列举接口也不泄露密码哈希。
+        let forged = call_public(
+            &fixture.store,
+            &fixture.config,
+            "GET",
+            &path,
+            &[("Cookie", "mz_share=deadbeef")],
+            "",
+        );
+        assert!(forged.body.contains("输入分享密码"));
+        let listed = call_read(
+            &fixture.store,
+            &fixture.config,
+            &format!("/api/v1/docs/{}/shares", fixture.uuid),
+            Some(&fixture.token),
+        )
+        .body;
+        assert!(!listed.contains("password_hash"));
+        assert!(!listed.contains("口令-2026"));
+    }
+
+    /// 撤销与过期都返回带安全头的 410 中文失效页。
+    #[test]
+    fn revoked_and_expired_shares_return_gone_page() {
+        let revoked = share_fixture("share-revoke", None, None);
+        let path = format!("/s/{}", revoked.share_token);
+        let revoke = call_write(
+            &revoked.store,
+            &revoked.config,
+            "DELETE",
+            &format!(
+                "/api/v1/docs/{}/shares?token_hash={}",
+                revoked.uuid, revoked.token_hash
+            ),
+            &fresh_key("share-revoke"),
+            Some(&revoked.token),
+            json!({}),
+        );
+        assert_eq!(revoke.status, 200, "{}", revoke.body);
+        assert_eq!(revoke.body_json().unwrap()["revoked"], true);
+        assert!(!revoke.body.contains(&revoked.share_token));
+        let gone = call_public(&revoked.store, &revoked.config, "GET", &path, &[], "");
+        assert_eq!(gone.status, 410);
+        assert!(gone.body.contains("分享链接已撤销或过期"));
+        assert_share_headers(&gone);
+
+        // 留出足够余量：夹具本身包含 Argon2 注册/登录，慢机器上也可能耗掉若干秒。
+        let expires_at = now_secs() + 5;
+        let expired = share_fixture("share-expire", None, Some(expires_at));
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        let gone = call_public(
+            &expired.store,
+            &expired.config,
+            "GET",
+            &format!("/s/{}", expired.share_token),
+            &[],
+            "",
+        );
+        assert_eq!(gone.status, 410, "{}", gone.body);
+        assert!(gone.body.contains("分享链接已撤销或过期"));
+        assert_share_headers(&gone);
     }
 }

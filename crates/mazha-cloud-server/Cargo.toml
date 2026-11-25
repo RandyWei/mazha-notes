@@ -28,6 +28,10 @@ argon2 = "0.5"
 # OsRng 需要 rand_core 的 getrandom feature；与 password-hash 0.4 共用 0.6 版本。
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
+# 分享页的安全边界：mazha-export 会把 Markdown 里的原始 HTML 块原样透传，
+# D56 的标签白名单只是基础，必须用 ammonia 对最终片段再做一次白名单净化，
+# 才能确保脚本/内联事件/危险 URL scheme 不进入只读分享页。
+ammonia = "4"
 time = "0.3"
 
 [dev-dependencies]
