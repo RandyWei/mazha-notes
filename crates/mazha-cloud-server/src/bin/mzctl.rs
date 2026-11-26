@@ -6,16 +6,19 @@
 //! - `mzctl backup <目录>`：用 `pg_dump` 导出自定义格式 dump + 资产副本 + 校验清单。
 //! - `mzctl verify <目录>`：纯校验备份完整性，不需要数据库。
 //! - `mzctl restore <目录>`：先校验再用 `pg_restore` 恢复数据库与资产。
+//! - `mzctl bill <self-hosted|starter|pro|auto>`：按服务端用量输出中文计量诊断（C8），只读不扣费。
 //!
 //! 所有数据库凭据只从环境变量读取；密码通过 `PGPASSWORD` 传给子进程，
 //! 绝不出现在命令行参数、日志或备份清单里。
 
+use mazha_cloud_server::billing::{PlanTier, meter, recommend_tier};
 use mazha_cloud_server::config::Config;
 use mazha_cloud_server::ops::{
     ASSETS_DIR, BackupManifest, DUMP_NAME, MANIFEST_NAME, hash_assets_dir, redact_database_url,
     split_database_url,
 };
 use mazha_cloud_server::pg::PgStore;
+use mazha_cloud_server::store::CloudStore;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -57,13 +60,66 @@ fn run() -> Result<(), String> {
             let dir = single_arg(args, "restore")?;
             restore(&dir)
         }
+        "bill" => {
+            let tier = single_value(args, "bill")?;
+            billing(&tier)
+        }
         _ => Err(usage()),
     }
 }
 
+/// 读取子命令唯一的值参数（非路径），用于 `bill <档位>`。
+fn single_value(mut args: impl Iterator<Item = String>, command: &str) -> Result<String, String> {
+    let value = args
+        .next()
+        .ok_or_else(|| format!("{command} 缺少参数；{}", usage()))?;
+    reject_extra(args, command)?;
+    Ok(value)
+}
+
+/// 解析计费档位字符串；`auto` 表示按用量推荐最小档位。
+fn parse_tier(raw: &str) -> Result<PlanTier, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "self-hosted" | "self" => Ok(PlanTier::SelfHosted),
+        "starter" => Ok(PlanTier::Starter),
+        "pro" => Ok(PlanTier::Pro),
+        _ => Err(format!(
+            "未知档位 {raw}，只支持 self-hosted / starter / pro / auto"
+        )),
+    }
+}
+
+/// `mzctl bill <档位|auto>`：按当前用量生成中文计量诊断（C8 托管准备）。
+///
+/// 只读诊断，不做任何扣费或写入；自部署 `self-hosted` 档永不判超额。
+fn billing(raw: &str) -> Result<(), String> {
+    let url = database_url()?;
+    let store = PgStore::connect(&url).map_err(|error| error.to_string())?;
+    let usage = store.usage_counts().map_err(|error| error.to_string())?;
+    let tier = if raw.trim().eq_ignore_ascii_case("auto") {
+        recommend_tier(&usage)
+    } else {
+        parse_tier(raw)?
+    };
+    let snapshot = meter(tier, &usage);
+    println!("计量档位：{}（{}）", tier.display_name(), tier.as_str());
+    println!(
+        "用量：知识库 {} / 文档 {} / 附件 {} 字节 / 分享 {} / 历史 {}",
+        usage.spaces, usage.documents, usage.assets_bytes, usage.shares, usage.revisions
+    );
+    if snapshot.is_over() {
+        for overage in &snapshot.overages {
+            println!("超额：{overage}");
+        }
+    } else {
+        println!("未超额；如需建议档位可执行 mzctl bill auto");
+    }
+    Ok(())
+}
+
 /// 固定用法文案；同时作为未知子命令的诊断。
 fn usage() -> String {
-    "用法：mzctl init|migrate | check | backup <目录> | verify <目录> | restore <目录>".to_owned()
+    "用法：mzctl init|migrate | check | backup <目录> | verify <目录> | restore <目录> | bill <档位|auto>".to_owned()
 }
 
 /// 拒绝多余参数：运维命令不接受隐式开关，避免误操作变成静默降级。
