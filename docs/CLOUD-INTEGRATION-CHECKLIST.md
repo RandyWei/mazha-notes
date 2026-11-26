@@ -2,7 +2,7 @@
 
 > 状态：**C1 建立（2026-11-25），随实现逐阶段更新**。本文把 [`CLOUD-SPACE-PLAN.md`](CLOUD-SPACE-PLAN.md) §10 的 Local-only L1–L7 / Cloud C1–C15 矩阵**可执行化**，供执行者照单逐项勾选；**不定义新契约**，字段、路径、错误码一律以 [`CLOUD-SPEC.md`](CLOUD-SPEC.md) 为准。
 >
-> 契约正本：[`CLOUD-SPEC.md`](CLOUD-SPEC.md)（接口冻结视图）；规划正本：[`CLOUD-SPACE-PLAN.md`](CLOUD-SPACE-PLAN.md) §10（测试与验收矩阵）/ §11（分期与退出标准）；决策见 [`SPEC.md`](../SPEC.md) §14 D118–D131（冲突时以编号更大的 D131 为准）。
+> 契约正本：[`CLOUD-SPEC.md`](CLOUD-SPEC.md)（接口冻结视图）；规划正本：[`CLOUD-SPACE-PLAN.md`](CLOUD-SPACE-PLAN.md) §10（测试与验收矩阵）/ §11（分期与退出标准）；决策见 [`SPEC.md`](../SPEC.md) §14 D118–D138（冲突时以编号更大的 D138 为准）。
 >
 > 历史归档：旧同步模式的 [`SYNC-SPEC.md`](SYNC-SPEC.md) 与 [`SYNC-INTEGRATION-CHECKLIST.md`](SYNC-INTEGRATION-CHECKLIST.md)（E1–E8）按 D131 **仅作历史档案，不再是契约或产品验收入口**。本文不沿用旧 wire（`MZS0`/九消息）、旧路由（`/sync/v0/*`）、工作区/设备 ID、旧 Bearer 工作区 token 与 `.mazha/sync-state.bin`。
 >
@@ -284,7 +284,7 @@ bash scripts/verify-local-only.sh
 
 - dry-run 返回逐条计划（创建/改名/跳过/覆盖 + `doc_uuid` + 附件哈希/数量）且服务端零写入（再次列举文档数量不变）。
 - 正式提交保留 CJK/CRLF/front-matter/wiki-link 原文；默认 `rename` 绝不静默覆盖，`skip`/`overwrite` 严格按显式策略；正文相对图片改写为 `/assets/<hash>`，`http(s):`/`data:`/锚点不变，附件可取回。
-- 未读取旧 `*.ws`/`.mazha/sync-state.bin`；与 C12 的 `mzctl import-local` 计划语义一致（CLI 本体留后续阶段）。
+- 未读取旧 `*.ws`/`.mazha/sync-state.bin`；与 C12 的导入计划语义一致（统一走 `POST /api/v1/import`，无独立 `mzctl import-local` 子命令）。
 
 **失败判定**
 
@@ -398,22 +398,22 @@ bash scripts/verify-local-only.sh
 
 - 静默覆盖或静默选择、坏帧被部分应用、过期版本仍静默写入、旧状态文件被读写、冲突不提示 → C11 失败。
 
-### C12 本地目录 / zip 导入云端（`mzctl import-local`）
+### C12 本地目录 / zip 导入云端（`POST /api/v1/import`）
 
-> 阶段：**后续阶段待验（C3；C0 已保证不读旧 `*.ws`）**
+> 阶段：**C3 实现完成（库 + HTTP 端点 + 纯逻辑单测）**；CLI 不作为独立子命令，统一走导入 API（D137/CLOUD-SPEC §7）；C0 已保证不读旧 `*.ws`
 
 **怎么制造**
 
-1. `mzctl import-local --from <目录> --to <知识库>`，目录含多级子目录、中文与图片；放入旧 `*.ws` 与 `.mazha/sync-state.bin` 作诱饵。
-2. 尝试执行 `mzctl migrate-sync`。
+1. 用 `mazha-cloud-import` 把含多级子目录、中文与图片（并放入旧 `*.ws` 与 `.mazha/sync-state.bin` 作诱饵）的目录编成 `ImportEntry[]` 或 base64 ZIP，`POST /api/v1/import`（先 `dry_run=true`，再正式提交）。
+2. 尝试执行 `mzctl import-local` / `mzctl migrate-sync`（应报未知子命令）。
 
 **期望现象**
 
-- 文档身份与附件不丢，目录层级映射为 `Folder` 树；命令成功；未读/未迁移 `*.ws` 与旧状态文件；不存在 `mzctl migrate-sync`。
+- 文档身份与附件不丢，目录层级映射为 `Folder` 树；导入成功；未读/未迁移 `*.ws` 与旧状态文件；`mzctl` 只有 `init|migrate|check|backup|verify|restore|bill`，**没有** `mzctl import-local` 或 `mzctl migrate-sync`。
 
 **失败判定**
 
-- 身份丢失、附件裂图、读到旧 `*.ws`、存在 `mzctl migrate-sync` → C12 失败。
+- 身份丢失、附件裂图、读到旧 `*.ws`、`mzctl` 存在 `import-local`/`migrate-sync` → C12 失败。
 
 ### C13 自部署升级 / Postgres schema 迁移 / 备份恢复
 
@@ -532,7 +532,7 @@ bash scripts/verify-local-only.sh
 - [ ] C9 中文搜索 + 权限隔离
 - [ ] C10 历史 / 回滚 / 回收站 / 分享链接保持
 - [ ] C11 离线收敛 / 三选一 / 不静默丢数据
-- [ ] C12 `mzctl import-local` 身份与附件不丢
+- [ ] C12 本地目录/zip 导入（`POST /api/v1/import`）身份与附件不丢，无 `mzctl import-local`
 - [ ] C13 自部署升级 / 迁移 / 备份恢复
 - [ ] C14 4xx 与诊断文案 / 坏帧零改动
 
