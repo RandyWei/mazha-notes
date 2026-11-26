@@ -16,6 +16,9 @@ WORKDIR /build
 # 只有依赖变化时这一层才失效，源码改动无需重编全部第三方 crate。
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
+# 根 Cargo.toml 的 [patch.crates-io] 把 jetscii 指向本地 vendor 补丁，
+# 必须一并复制，否则容器内解析依赖时找不到补丁路径而构建失败。
+COPY vendor/ vendor/
 # platforms/ 是独立 workspace，不参与根构建；显式排除无需复制。
 RUN cargo build --release --locked -p mazha-cloud-server --bin mazha-cloud-server \
     && cargo build --release --locked -p mazha-cloud-server --bin mzctl
