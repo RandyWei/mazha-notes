@@ -87,6 +87,10 @@ pub struct Settings {
     pub source_mode: bool,
     /// 文件树展开状态：键为工作区根目录字符串，值为已展开的相对目录路径列表（D72）。
     pub tree_expanded: BTreeMap<String, Vec<String>>,
+    /// 云空间服务地址；空字符串 = Local-only，不发起任何云请求（D136）。
+    pub cloud_server_url: String,
+    /// 云空间用户名，仅用于登录提示与展示；令牌/密码绝不写入本文件（D136）。
+    pub cloud_username: String,
 }
 
 impl Default for Settings {
@@ -101,6 +105,8 @@ impl Default for Settings {
             typewriter_mode: false,
             source_mode: false,
             tree_expanded: BTreeMap::new(),
+            cloud_server_url: String::new(),
+            cloud_username: String::new(),
         }
     }
 }
@@ -137,6 +143,9 @@ impl Settings {
         self.mono_font_family = trim_non_empty(self.mono_font_family.take());
         self.font_size = self.font_size.map(clamp_font_size);
         self.mono_font_size = self.mono_font_size.map(clamp_mono_font_size);
+        // 云配置是纯文本：去掉首尾空白，空串继续代表未配置（Local-only）。
+        self.cloud_server_url = self.cloud_server_url.trim().to_string();
+        self.cloud_username = self.cloud_username.trim().to_string();
     }
 
     /// 正文字体显示名（用于命令面板/状态栏）。
@@ -165,11 +174,16 @@ impl Settings {
         let typewriter_mode = self.typewriter_mode;
         let source_mode = self.source_mode;
         let tree_expanded = std::mem::take(&mut self.tree_expanded);
+        // 云配置不是外观设置，"恢复默认外观"不应清掉用户已配置的服务地址/用户名。
+        let cloud_server_url = std::mem::take(&mut self.cloud_server_url);
+        let cloud_username = std::mem::take(&mut self.cloud_username);
         *self = Self::default();
         self.focus_mode = focus_mode;
         self.typewriter_mode = typewriter_mode;
         self.source_mode = source_mode;
         self.tree_expanded = tree_expanded;
+        self.cloud_server_url = cloud_server_url;
+        self.cloud_username = cloud_username;
     }
 
     /// 取某工作区已保存的文件树展开目录列表（无记录时为空）。
@@ -326,6 +340,8 @@ mod tests {
                 "/tmp/ws".to_string(),
                 vec!["sub".to_string(), "sub/deep".to_string()],
             )]),
+            cloud_server_url: "https://cloud.example.com".into(),
+            cloud_username: "阿札".into(),
         };
         let json = serde_json::to_string(&settings).unwrap();
         let parsed: Settings = serde_json::from_str(&json).unwrap();
@@ -337,6 +353,8 @@ mod tests {
         assert!(parsed.focus_mode);
         assert!(parsed.typewriter_mode);
         assert!(!parsed.source_mode);
+        assert_eq!(parsed.cloud_server_url, "https://cloud.example.com");
+        assert_eq!(parsed.cloud_username, "阿札");
         assert_eq!(
             parsed.tree_expanded_for("/tmp/ws"),
             vec!["sub".to_string(), "sub/deep".to_string()]
@@ -403,6 +421,58 @@ mod tests {
         assert!(settings.focus_mode);
         assert!(settings.typewriter_mode);
         assert!(settings.source_mode);
+    }
+
+    /// D136：旧 settings.json 没有云字段时必须按空串解析，且不能回写任何敏感键。
+    #[test]
+    fn 旧设置缺少云字段时按空串兼容() {
+        let legacy = r#"{
+            "theme": "dark",
+            "sync_server_url": "https://old.example.com",
+            "cloud_token": "never-write-me",
+            "password": "never-write-me-either"
+        }"#;
+        let mut parsed: Settings = serde_json::from_str(legacy).unwrap();
+        parsed.normalize();
+        assert_eq!(parsed.cloud_server_url, "");
+        assert_eq!(parsed.cloud_username, "");
+        // 重新序列化只带非敏感的新字段，旧同步键与 token/password 一律不落盘。
+        let saved = serde_json::to_string(&parsed).unwrap();
+        assert!(saved.contains("\"cloud_server_url\":\"\""));
+        assert!(saved.contains("\"cloud_username\":\"\""));
+        assert!(!saved.contains("cloud_token"));
+        assert!(!saved.contains("password"));
+        assert!(!saved.contains("never-write-me"));
+    }
+
+    /// D136：新字段参与正常序列化往返，`normalize()` 去掉首尾空白。
+    #[test]
+    fn 云设置字段序列化往返并去除首尾空白() {
+        let mut settings = Settings {
+            cloud_server_url: "  https://cloud.example.com  ".into(),
+            cloud_username: "  阿札  ".into(),
+            ..Settings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.cloud_server_url, "https://cloud.example.com");
+        assert_eq!(settings.cloud_username, "阿札");
+        let json = serde_json::to_string(&settings).unwrap();
+        let parsed: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.cloud_server_url, "https://cloud.example.com");
+        assert_eq!(parsed.cloud_username, "阿札");
+    }
+
+    /// 云配置不是外观项，恢复默认外观不得清空服务地址/用户名。
+    #[test]
+    fn 恢复默认外观保留云空间设置() {
+        let mut settings = Settings {
+            cloud_server_url: "https://cloud.example.com".into(),
+            cloud_username: "阿札".into(),
+            ..Settings::default()
+        };
+        settings.reset_appearance();
+        assert_eq!(settings.cloud_server_url, "https://cloud.example.com");
+        assert_eq!(settings.cloud_username, "阿札");
     }
 
     #[test]

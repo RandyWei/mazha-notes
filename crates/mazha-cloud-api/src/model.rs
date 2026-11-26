@@ -160,7 +160,11 @@ pub struct LocalAccount {
     pub user_id: UserId,
     /// 登录用户名。
     pub username: String,
-    /// 服务端保存的密码哈希；客户端只应在管理员接口中看到该字段。
+    /// 服务端保存的密码哈希；注册/登录响应不返回该字段，反序列化为空串。
+    ///
+    /// 服务端刻意不回传哈希，客户端必须容忍字段缺失；`default` 只影响入站解码，
+    /// 不改变序列化输出，也不会让客户端拿到任何秘密。
+    #[serde(default)]
     pub password_hash: String,
     /// 创建时间，Unix 秒。
     pub created_at: i64,
@@ -190,6 +194,35 @@ impl CredentialKind {
             Self::Device => "device",
         }
     }
+}
+
+/// 登录 / 设备授权成功响应：明文 token 唯一出现处（D123 / D136）。
+///
+/// 服务端只保留 token 的 SHA-256 哈希，明文仅在本响应里返回一次；客户端
+/// 必须立刻把它交给安全存储（macOS 键链 / 环境变量回退），不得写进
+/// settings.json、日志或任何本地云状态文件。两个端点的响应字段略有差异：
+/// `POST /auth/login` 带 `user` 且无 `kind`，`POST /auth/device/token` 反之。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuedToken {
+    /// Bearer token 明文，仅本次响应出现。
+    pub token: String,
+    /// token 类型，服务端固定返回小写 `bearer`。
+    #[serde(default = "default_token_type")]
+    pub token_type: String,
+    /// 登录响应携带的当前账号；设备授权响应没有该字段。
+    #[serde(default)]
+    pub user: Option<LocalAccount>,
+    /// 凭据类型；设备授权响应为 `device`，登录响应没有该字段。
+    #[serde(default)]
+    pub kind: Option<CredentialKind>,
+    /// 过期时间（Unix 秒），`None` 表示不过期。
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+/// `IssuedToken.token_type` 的服务端默认值，兼容旧响应缺字段的情况。
+fn default_token_type() -> String {
+    "bearer".to_owned()
 }
 
 /// 凭据元信息。token 本身不明文落库，这里只放哈希与授权范围（D123）。
@@ -256,6 +289,17 @@ pub struct Folder {
     pub sort_order: i32,
 }
 
+/// 兼容服务端对「尚无正文」文档返回的 `head: null`：客户端按空串处理。
+///
+/// 只影响入站解码；序列化仍输出普通字符串，字段类型与冻结契约保持不变。
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.unwrap_or_default())
+}
+
 /// 云文档稳定元数据。`doc_uuid` 永不变化，改名只更新元数据（D120）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
@@ -270,6 +314,7 @@ pub struct Document {
     /// 别名列表，用于搜索与 wiki-link 显示名。
     pub aliases: Vec<String>,
     /// 当前内容帧引用（服务端返回的 head 标识），不用于分享固定版本。
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub head: String,
     /// 单调递增的元数据/内容版本号，用于冲突检测。
     pub revision: u64,

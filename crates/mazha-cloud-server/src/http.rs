@@ -5530,10 +5530,13 @@ mod tests {
         assert!(gone.body.contains("分享链接已撤销或过期"));
         assert_share_headers(&gone);
 
-        // 留出足够余量：夹具本身包含 Argon2 注册/登录，慢机器上也可能耗掉若干秒。
-        let expires_at = now_secs() + 5;
-        let expired = share_fixture("share-expire", None, Some(expires_at));
-        std::thread::sleep(std::time::Duration::from_secs(6));
+        // 创建时只允许未来时间；夹具含 Argon2 注册/登录，直接改写内存状态来
+        // 模拟过期，避免 sleep 受机器负载影响造成偶发失败。
+        let expired = share_fixture("share-expire", None, Some(now_secs() + 3600));
+        expired
+            .store
+            .set_share_expires_at(&expired.token_hash, Some(now_secs() - 1))
+            .expect("改写分享过期时间成功");
         let gone = call_public(
             &expired.store,
             &expired.config,

@@ -223,6 +223,15 @@ N1 实时多人光标/选区协作；N2 组织/团队/审批流；N3 首版云�
 - **配额 / 限流**：写接口进程内令牌桶按用户（否则 IP）限流，超限 429 + `Retry-After`；文档数/分享数/历史条数超限 413 + 中文诊断；参数错误 400，禁止 500 掩盖。`GET /api/v1/usage` → `UsageReport{spaces,documents,assets_bytes,shares,revisions,trash_entries}`；`/metrics` 不含凭据。默认值见 SPEC D135。
 - **存储 / 纯逻辑**：迁移 `004_history.sql` 只增不删（`revisions` 表、清理索引；复用 `trash`）。新 crate `mazha-cloud-history` 承载快照编解码、保留/清理计划、匹配与 snippet、配额判定；无网络/GUI/async/线程，Local-only 不构造。
 
+### 7.2 C6 客户端 / 门控冻结（D136）
+
+- **三态门控**：`cloud_gate(server_url, has_token)` → `LocalOnly | NeedsLogin | Connected`。空 URL 不得构造 `HttpClient`/`CloudSession`/`CloudLocal`/token 存储，不得出现云 UI、云状态文件或云文案；未登录只显示「登录云空间」，登录后才有云侧栏。
+- **传输**：`mazha-cloud-http` 用同步 `ureq` 实现全部 39 个 `CloudClient` 方法；Bearer token 与 `Idempotency-Key` 只进请求头，不进日志；二进制字段按模型定义的字节数组传输；错误体 `{"error":{"code","message"}}` 映射为冻结的 `CloudApiError`，服务端 410 → `NotFound`，网络/解码失败 → 客户端专用 `Transport`（503）。
+- **编排**：`CloudSession` 通过 `dyn CloudClient` 注入传输，本地状态只走 `mazha-cloud-local` 三文件；首绑定三选一必须显式确认；拉取写回本地文件、保存走 outbox → `post_content` → ack/`record_push`；400/409/413/429 只显示中文诊断，绝不静默覆盖。
+- **令牌**：macOS 走 `security-framework` 键链，`MAZHA_CLOUD_TOKEN` 仅作回退；settings.json 与日志绝不写明文 token；仅 Cloud 模式读取。
+- **E2E 实测兼容口径（不翻案）**：注册响应不含 `password_hash` ⇒ 该字段反序列化缺省为空串；新建未写正文的文档 `head` 可为 `null` ⇒ 反序列化为空串；设备码 JSON 字段名为 `code` ⇒ `DeviceCode.device_code` 加 `serde(alias = "code")`。三者都是入站兼容，不改冻结 wire/出站序列化。`login`/`exchange_device_token` 返回一次性明文 `IssuedToken`，`list_revisions` 返回 `RevisionSummary`；认证与 dry-run 等 trait 无 key 参数的写端点由传输层生成一次性 `Idempotency-Key`；连接/解码失败映射为客户端专用 `Transport`(503)，服务端 `From` 映射为 `Storage`。
+- **验收（0.1.142）**：根 fmt/clippy/test **909**、桌面 **130**、`verify-local-only.sh` PASS 9 / FAIL 0；内存后端真实 HTTP E2E（登录 / CRUD / 多级文件夹 / 绑定拉推 / 冲突 409 / 历史搜索回收站用量 / 4xx 与 503 映射）全过。GUI 运行时按 `CLOUD-INTEGRATION-CHECKLIST.md` 手工验收。
+
 | 项 | 冻结口径 |
 | --- | --- |
 | 数据库 | `CloudStore` trait：`PostgresStore` **默认**（正文帧 `bytea`，搜索/FTS 与审计走索引）；`SqliteStore` **仅供本地开发自测**，不进部署主路径（D125 / N8）。 |

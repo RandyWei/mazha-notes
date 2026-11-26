@@ -65,10 +65,19 @@ use mazha_md::{FootnoteIndex, MediaElement, MediaKind, SpanKind, SpanRole, parse
 use mazha_store::{
     DocPath, Entry, EntryKind, FileSystemProvider, StorageProvider, WatchEvent, WatchHandle,
 };
+mod cloud;
+mod cloud_gate;
+mod cloud_token;
 mod media;
 mod oblique;
 mod settings;
 
+// C6 云空间接线：Local-only 时这些类型一个都不会被构造（见 `init_cloud_session`）。
+use cloud::{CloudGate, CloudSession, cloud_gate};
+use cloud_token::CloudTokenStore;
+use mazha_cloud_api::{CloudClient, LoginRequest};
+use mazha_cloud_http::HttpClient;
+use mazha_cloud_local::BindingDecision;
 use settings::{FONT_STEP, Settings, ThemePreference, clamp_font_size, clamp_mono_font_size};
 
 /// 未指定文件时的内置示例文档（覆盖主要语法，便于肉眼验收投影渲染）。
@@ -2600,6 +2609,21 @@ enum PaletteAction {
     MonoFontSizeUp,
     MonoFontSizeDown,
     ResetAppearance,
+    // C6 云空间命令：只有配置服务地址后才出现在面板与菜单中。
+    CloudLogin,
+    CloudLogout,
+    CloudRefresh,
+    CloudPull,
+    CloudPush,
+    CloudBindImport,
+    CloudBindAdopt,
+    CloudBindCopy,
+    CloudSearch,
+    CloudHistory,
+    CloudTrash,
+    CloudRestoreRevision,
+    CloudRestoreTrash,
+    CloudUsage,
 }
 
 /// 桌面可导出的目标格式（D82：对应 `mazha-export` 的四个 API）。
@@ -2736,6 +2760,51 @@ fn export_status_should_clear(status: Option<&ExportStatus>, seq: u64) -> bool {
 /// 默认状态栏快捷键提示（无导出时用）。
 const DEFAULT_STATUS_HINT: &str =
     "Cmd+O 打开 · Cmd+S 保存 · Cmd+F 查找替换 · Cmd+Shift+F 全工作区搜索";
+
+/// C6 硬门控：服务地址为空时立即返回，绝不构造云对象、不读令牌/钥匙串。
+///
+/// 只有确认进入 Cloud 模式后才读取令牌；令牌缺失时交由上层显示「未登录」。
+fn init_cloud_session(settings: &Settings) -> Option<CloudSession> {
+    if cloud_gate(&settings.cloud_server_url, false) == CloudGate::LocalOnly {
+        return None;
+    }
+    let store = CloudTokenStore::new("icu.bughub.app.mazha");
+    let token = store.load()?;
+    let client = HttpClient::new(settings.cloud_server_url.clone()).with_token(token);
+    // 云状态文件固定放在当前工作目录的 `.mazha-cloud/`，与 Local-only 文档目录隔离。
+    let root = std::env::current_dir()
+        .unwrap_or_default()
+        .join(".mazha-cloud");
+    match CloudSession::new(Box::new(client), &root, &settings.cloud_username) {
+        Ok(session) => Some(session),
+        Err(error) => {
+            eprintln!("云空间初始化失败：{error}");
+            None
+        }
+    }
+}
+
+/// 把命令面板输入解析为「用户名 密码」；多余空白按分隔符处理，密码不回显。
+fn parse_cloud_credentials(query: &str) -> Option<(&str, &str)> {
+    let mut parts = query.split_whitespace();
+    let username = parts.next()?;
+    let password = parts.next()?;
+    if parts.next().is_some() || username.is_empty() || password.is_empty() {
+        return None;
+    }
+    Some((username, password))
+}
+
+/// 按本地文件路径从云会话状态中找已绑定的 `doc_uuid`（纯查表，不访问网络）。
+fn cloud_uuid_for_path(session: &CloudSession, path: Option<&Path>) -> Option<String> {
+    let target = path?.to_string_lossy().into_owned();
+    session
+        .state()
+        .documents
+        .iter()
+        .find(|row| row.local_path.as_deref() == Some(target.as_str()))
+        .map(|row| row.doc_uuid.clone())
+}
 
 /// 纯函数：D83 导出状态提示，导出失败时用强调色显示。
 fn status_bar_hint(export: Option<&ExportStatus>) -> (String, bool) {
@@ -3171,6 +3240,10 @@ fn menu_key_bindings() -> Vec<KeyBinding> {
 
 /// 主窗口内容：文档视图（投影渲染 + 多光标/选区）。
 struct DocView {
+    /// 已登录时存在的云会话；Local-only 与未登录恒为 `None`。
+    cloud_session: Option<CloudSession>,
+    /// 云操作结果的中文提示，直接显示在状态栏。
+    cloud_notice: String,
     #[allow(dead_code)]
     tabs: Vec<Tab>,
     #[allow(dead_code)]
@@ -3383,6 +3456,8 @@ impl DocView {
             external_change: None,
             read_failed,
         };
+        // C6：只有服务地址非空才进入云分支；Local-only 连令牌存储都不构造。
+        let cloud_session = init_cloud_session(&settings);
         let focus = cx.focus_handle();
         let focus_sub = cx.on_focus(&focus, window, |view, _, cx| view.start_blink(cx));
         let blur_sub = cx.on_blur(&focus, window, |view, _, cx| view.stop_blink(cx));
@@ -3393,6 +3468,8 @@ impl DocView {
             }
         });
         Self {
+            cloud_session,
+            cloud_notice: String::new(),
             tabs: vec![t],
             active: 0,
             path: path.cloned(),
@@ -5481,7 +5558,7 @@ impl DocView {
         };
         let font_size: f32 = self.font_size.into();
         let mono_font_size: f32 = self.mono_font_size.into();
-        vec![
+        let mut commands = vec![
             mk("新建标签页", "Cmd+T", NewTab),
             mk("关闭标签页", "Cmd+W", CloseTab),
             mk("关闭全部标签页", "Cmd+Shift+W", CloseAllTabs),
@@ -5572,7 +5649,34 @@ impl DocView {
                 MonoFontSizeDown,
             ),
             mk("重置外观设置", "Cmd+Option+0", ResetAppearance),
-        ]
+        ];
+        // Local-only 一条云命令都不能出现；未登录只给登录入口（D136）。
+        if cloud_gate(
+            &self.settings.cloud_server_url,
+            self.cloud_session.is_some(),
+        ) == CloudGate::LocalOnly
+        {
+            return commands;
+        }
+        commands.push(mk("云空间：登录（用户名 密码）", "", CloudLogin));
+        if self.cloud_session.is_some() {
+            commands.extend([
+                mk("云空间：退出登录", "", CloudLogout),
+                mk("云空间：刷新", "", CloudRefresh),
+                mk("云空间：拉取当前文档", "", CloudPull),
+                mk("云空间：推送当前文档", "", CloudPush),
+                mk("云空间：绑定当前文档（导入本地）", "", CloudBindImport),
+                mk("云空间：采用云端覆盖本地", "", CloudBindAdopt),
+                mk("云空间：保留云端副本", "", CloudBindCopy),
+                mk("云空间：搜索（输入标题词）", "", CloudSearch),
+                mk("云空间：历史", "", CloudHistory),
+                mk("云空间：回收站", "", CloudTrash),
+                mk("云空间：回滚历史（输入快照 ID）", "", CloudRestoreRevision),
+                mk("云空间：恢复回收站（输入条目 ID）", "", CloudRestoreTrash),
+                mk("云空间：用量", "", CloudUsage),
+            ]);
+        }
+        commands
     }
 
     /// 命令面板：按查询过滤命令（大小写不敏感子串），返回匹配到的原下标。
@@ -5644,7 +5748,160 @@ impl DocView {
             MonoFontSizeUp => self.adjust_mono_font_size(FONT_STEP, cx),
             MonoFontSizeDown => self.adjust_mono_font_size(-FONT_STEP, cx),
             ResetAppearance => self.reset_appearance(window, cx),
+            CloudLogin | CloudLogout | CloudRefresh | CloudPull | CloudPush | CloudBindImport
+            | CloudBindAdopt | CloudBindCopy | CloudSearch | CloudHistory | CloudTrash
+            | CloudRestoreRevision | CloudRestoreTrash | CloudUsage => {
+                self.run_cloud_command(action, cx)
+            }
         }
+    }
+
+    /// 执行云空间命令；所有失败都写进状态栏的中文提示，绝不打断本地编辑。
+    fn run_cloud_command(&mut self, action: PaletteAction, cx: &mut Context<Self>) {
+        use PaletteAction::*;
+        let query = self.cmd_palette.query.trim().to_owned();
+        match action {
+            CloudLogin => {
+                // 面板查询形如「云空间：登录 alice password-123」，必须恰好两段凭据。
+                let Some((username, password)) = parse_cloud_credentials(&query) else {
+                    self.cloud_notice = "登录格式：云空间：登录 用户名 密码".to_owned();
+                    return;
+                };
+                let client = HttpClient::new(self.settings.cloud_server_url.clone());
+                match client.login(&LoginRequest {
+                    username: username.to_owned(),
+                    password: password.to_owned(),
+                }) {
+                    Ok(issued) => {
+                        let store = CloudTokenStore::new("icu.bughub.app.mazha");
+                        if let Err(error) = store.save(&issued.token) {
+                            self.cloud_notice = format!("保存云令牌失败：{error}");
+                            return;
+                        }
+                        let authed = HttpClient::new(self.settings.cloud_server_url.clone())
+                            .with_token(issued.token);
+                        let root = std::env::current_dir()
+                            .unwrap_or_default()
+                            .join(".mazha-cloud");
+                        match CloudSession::new(Box::new(authed), &root, username) {
+                            Ok(mut session) => {
+                                self.cloud_notice = match session.refresh() {
+                                    Ok(()) => "云空间已登录并同步完成".to_owned(),
+                                    Err(error) => format!("云空间已登录，刷新失败：{error}"),
+                                };
+                                self.cloud_session = Some(session);
+                            }
+                            Err(error) => self.cloud_notice = format!("云会话初始化失败：{error}"),
+                        }
+                    }
+                    Err(error) => self.cloud_notice = format!("登录云空间失败：{error}"),
+                }
+            }
+            CloudLogout => {
+                self.cloud_session = None;
+                let store = CloudTokenStore::new("icu.bughub.app.mazha");
+                self.cloud_notice = match store.clear() {
+                    Ok(()) => "已退出云空间".to_owned(),
+                    Err(error) => format!("退出云空间失败：{error}"),
+                };
+            }
+            _ => {
+                let Some(session) = self.cloud_session.as_mut() else {
+                    self.cloud_notice = "云空间未登录，请先登录".to_owned();
+                    return;
+                };
+                let path = self.path.clone();
+                let uuid = cloud_uuid_for_path(session, path.as_deref());
+                let last_arg = || {
+                    query
+                        .split_whitespace()
+                        .next_back()
+                        .unwrap_or("")
+                        .to_owned()
+                };
+                self.cloud_notice = match action {
+                    CloudRefresh => match session.refresh() {
+                        Ok(()) => "云空间已刷新".to_owned(),
+                        Err(error) => format!("刷新云空间失败：{error}"),
+                    },
+                    CloudPull => match (path.as_deref(), uuid.as_deref()) {
+                        (Some(path), Some(uuid)) => match session.pull(uuid, path) {
+                            Ok(true) => "已拉取云端最新正文".to_owned(),
+                            Ok(false) => "本地已是最新正文".to_owned(),
+                            Err(error) => format!("拉取失败：{error}"),
+                        },
+                        _ => "当前文档尚未绑定云文档".to_owned(),
+                    },
+                    CloudPush => match (path.as_deref(), uuid.as_deref()) {
+                        (Some(path), Some(uuid)) => match session.push(uuid, path) {
+                            Ok(()) => "已推送本地正文到云端".to_owned(),
+                            Err(error) => format!("推送失败（本地数据未丢）：{error}"),
+                        },
+                        _ => "当前文档尚未绑定云文档".to_owned(),
+                    },
+                    CloudBindImport | CloudBindAdopt | CloudBindCopy => {
+                        match (path.as_deref(), last_arg()) {
+                            (Some(path), uuid) if !uuid.is_empty() => {
+                                let decision = match action {
+                                    CloudBindImport => BindingDecision::ImportLocal,
+                                    CloudBindAdopt => BindingDecision::AdoptCloud,
+                                    _ => BindingDecision::KeepCopy,
+                                };
+                                match session.bind_document(path, &uuid, decision) {
+                                    Ok(row) => format!("已绑定云文档：{}", row.title),
+                                    Err(error) => format!("绑定云文档失败：{error}"),
+                                }
+                            }
+                            _ => "绑定格式：云空间：绑定… doc_uuid".to_owned(),
+                        }
+                    }
+                    CloudSearch => match session.search(&last_arg()) {
+                        Ok(rows) if rows.is_empty() => "未找到匹配的云文档".to_owned(),
+                        Ok(rows) => format!("找到 {} 篇云文档：{}", rows.len(), rows[0].title),
+                        Err(error) => format!("搜索云文档失败：{error}"),
+                    },
+                    CloudHistory => match uuid.as_deref() {
+                        Some(uuid) => match session.history_lines(uuid) {
+                            Ok(lines) if lines.is_empty() => "暂无历史快照".to_owned(),
+                            Ok(lines) => format!("最新快照：{}", lines[0]),
+                            Err(error) => format!("读取历史失败：{error}"),
+                        },
+                        None => "当前文档尚未绑定云文档".to_owned(),
+                    },
+                    CloudTrash => match session.trash_lines() {
+                        Ok(lines) if lines.is_empty() => "回收站为空".to_owned(),
+                        Ok(lines) => format!("回收站条目：{}", lines[0]),
+                        Err(error) => format!("读取回收站失败：{error}"),
+                    },
+                    CloudRestoreRevision => match (uuid.as_deref(), last_arg()) {
+                        (Some(uuid), revision) if !revision.is_empty() => {
+                            match session.restore_revision(uuid, &revision) {
+                                Ok(()) => "已回滚到指定历史快照".to_owned(),
+                                Err(error) => format!("回滚失败：{error}"),
+                            }
+                        }
+                        _ => "回滚格式：云空间：回滚历史 快照ID（当前文档须已绑定）".to_owned(),
+                    },
+                    CloudRestoreTrash => {
+                        let trash_id = last_arg();
+                        if trash_id.is_empty() {
+                            "恢复格式：云空间：恢复回收站 条目ID".to_owned()
+                        } else {
+                            match session.restore_trash(&trash_id) {
+                                Ok(()) => "已从回收站恢复".to_owned(),
+                                Err(error) => format!("恢复回收站条目失败：{error}"),
+                            }
+                        }
+                    }
+                    CloudUsage => match session.usage_text() {
+                        Ok(text) => text,
+                        Err(error) => format!("读取用量失败：{error}"),
+                    },
+                    _ => String::new(),
+                };
+            }
+        }
+        cx.notify();
     }
 
     fn run_menu_command(
@@ -5978,6 +6235,22 @@ impl DocView {
                 eprintln!("保存失败：{}", e);
             } else {
                 self.saved_text = Some(self.doc.text().to_string());
+                // C6：本地保存已经成功，云推送只是尽力而为；失败只写提示，
+                // 离线编辑仍留在本地 outbox，绝不阻塞编辑或回滚本地文件。
+                let uuid = self
+                    .cloud_session
+                    .as_ref()
+                    .and_then(|session| cloud_uuid_for_path(session, Some(&path)));
+                let pushed = match (self.cloud_session.as_mut(), uuid.as_deref(), path.as_ref()) {
+                    (Some(session), Some(uuid), path) => Some(session.push(uuid, path)),
+                    _ => None,
+                };
+                if let Some(result) = pushed {
+                    self.cloud_notice = match result {
+                        Ok(()) => "本地已保存并推送云端".to_owned(),
+                        Err(error) => format!("本地已保存，云推送待重试：{error}"),
+                    };
+                }
                 // 当前标签标题直接从 `self` 实时读取；`tabs[active]` 在切走时统一回写，
                 // 这里不能调用 `sync_current_tab`（它会把 `self.doc` move 走）。
                 cx.notify();
@@ -7556,7 +7829,18 @@ impl Render for DocView {
                 row.into_any_element()
             });
         // D83：导出反馈占用状态栏右侧提示位，失败用强调色、进行中用链接色。
-        let (status_hint, status_hint_alert) = status_bar_hint(self.export_status.as_ref());
+        let (mut status_hint, status_hint_alert) = status_bar_hint(self.export_status.as_ref());
+        // C6：云状态与反馈只在 Cloud 模式出现；Local-only 保持原有本地文案。
+        if let Some(session) = &self.cloud_session {
+            let state = session.state();
+            status_hint = format!("{}｜{status_hint}", state.status);
+        } else if cloud_gate(&self.settings.cloud_server_url, false) != CloudGate::LocalOnly {
+            status_hint = format!("云空间未登录｜{status_hint}");
+        }
+        if !self.cloud_notice.is_empty() {
+            let notice: String = self.cloud_notice.chars().take(80).collect();
+            status_hint = format!("{notice}｜{status_hint}");
+        }
         let status_hint_color = if status_hint_alert {
             palette.accent
         } else if self.export_status.is_some() {
@@ -11856,14 +12140,14 @@ mod tests {
         let line = |needle: &str| p.line_of_source(text.find(needle).expect(needle));
 
         // 段落内三行互相扩展，遇空行/标题截断。
-        assert_eq!(focus_line_range(&p, line("第一段第二行")), 0..3);
+        assert_eq!(focus_line_range(p, line("第一段第二行")), 0..3);
         // 标题自身、标题后的普通行各自独立（相邻是标题/空行）。
-        assert_eq!(focus_line_range(&p, line("# 标题")), 4..5);
-        assert_eq!(focus_line_range(&p, line("后续文字")), 5..6);
+        assert_eq!(focus_line_range(p, line("# 标题")), 4..5);
+        assert_eq!(focus_line_range(p, line("后续文字")), 5..6);
         // 代码块属于块 widget：整块（围栏行到闭合围栏）高亮。
-        assert_eq!(focus_line_range(&p, line("fn main()")), 7..10);
+        assert_eq!(focus_line_range(p, line("fn main()")), 7..10);
         // 末尾段落独立成段。
-        assert_eq!(focus_line_range(&p, line("尾段")), 11..12);
+        assert_eq!(focus_line_range(p, line("尾段")), 11..12);
     }
 
     /// 打字机模式（D78）：光标中心在中心带内不滚动，越出带才滚回带边缘并受边界 clamp。
@@ -12239,7 +12523,7 @@ mod tests {
         // 目录不能复制进自身，避免无限递归。
         let nested = target_root.join("nested");
         std::fs::create_dir(&nested).expect("创建目录");
-        assert!(plan_imports(&[nested.clone()], &nested).is_empty());
+        assert!(plan_imports(std::slice::from_ref(&nested), &nested).is_empty());
     }
 
     /// 递归复制保留目录结构与文件内容，且不动来源（Finder 原件必须保留）。
@@ -12510,7 +12794,7 @@ mod tests {
     fn inline_texes_exclude_math_block_body() {
         let mut doc = Document::new("行内 $x^2$ 与块 $$\n\\frac{1}{2}\n$$ 结束");
         let p = doc.projection();
-        let texes = collect_inline_texes(&p);
+        let texes = collect_inline_texes(p);
         assert!(texes.contains(&"x^2".to_string()));
         assert!(
             !texes.iter().any(|t| t.contains("frac")),
@@ -12607,7 +12891,12 @@ mod tests {
         assert!(preview.size.height > px(0.) && preview.size.height < px(4000.));
         // 栅格化后必须有实际字形/线条像素，避免「SVG 解析成功但图像全透明」的假成功。
         let pixels = preview.data.as_bytes(0).expect("图表图像应有首帧");
-        let drawn = pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+        let drawn = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 0)
+            .count();
         assert!(drawn > 100, "图表图像不应为空白，实际不透明像素 {drawn}");
         // 背景透明（D77 细化）：SVG 根节点白底已设 transparent，角落 padding 区
         // 没有节点/连线，alpha 应为 0；否则深色主题下会出现突兀白块。

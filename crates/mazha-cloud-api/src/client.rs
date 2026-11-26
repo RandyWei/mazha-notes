@@ -14,8 +14,8 @@ use crate::import_export::{
     ConflictPolicy, ExportFormat, ImportEntry, ImportPlanResponse, ImportResult,
 };
 use crate::model::{
-    Credential, DocBody, Document, Folder, InstanceConfig, KnowledgeBase, LocalAccount, Revision,
-    SearchHit, SearchScope, ShareLink, TrashEntryView, UsageReport, Visibility,
+    DocBody, Document, Folder, InstanceConfig, IssuedToken, KnowledgeBase, LocalAccount,
+    RevisionSummary, SearchHit, SearchScope, ShareLink, TrashEntryView, UsageReport, Visibility,
 };
 use crate::shares::CreatedShare;
 
@@ -40,7 +40,8 @@ pub struct LoginRequest {
 /// 设备授权码与展示信息（`POST /api/v1/auth/device/code`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCode {
-    /// 换取 token 时使用的随机设备码。
+    /// 换取 token 时使用的随机设备码；服务端 JSON 字段名为 `code`。
+    #[serde(alias = "code")]
     pub device_code: String,
     /// 桌面展示给用户、在浏览器确认时输入的短码。
     pub user_code: String,
@@ -248,9 +249,12 @@ pub trait CloudClient {
 
     /// 本地账号登录（`POST /api/v1/auth/login`）。
     ///
+    /// 返回的 [`IssuedToken`] 携带明文 token，调用方必须立刻存入安全存储；
+    /// `Credential` 只描述服务端保存的哈希元数据，不能代替本响应。
+    ///
     /// # Errors
     /// 用户名或密码错误返回 `Unauthorized`。
-    fn login(&self, req: &LoginRequest) -> Result<Credential, CloudApiError>;
+    fn login(&self, req: &LoginRequest) -> Result<IssuedToken, CloudApiError>;
 
     /// 注销当前凭据（`POST /api/v1/auth/logout`）。
     ///
@@ -266,9 +270,12 @@ pub trait CloudClient {
 
     /// 用设备码换取 `device` 凭据（`POST /api/v1/auth/device/token`）。
     ///
+    /// 与 `login` 相同，明文 token 只在 [`IssuedToken`] 中出现一次。
+    ///
     /// # Errors
     /// 短码未确认、过期或错误时返回 `Unauthorized` 或 `BadRequest`。
-    fn exchange_device_token(&self, req: &DeviceTokenRequest) -> Result<Credential, CloudApiError>;
+    fn exchange_device_token(&self, req: &DeviceTokenRequest)
+    -> Result<IssuedToken, CloudApiError>;
 
     /// 列举调用者可见的知识库，列表项带 `role`（`GET /api/v1/spaces`）。
     ///
@@ -464,7 +471,7 @@ pub trait CloudClient {
     ///
     /// # Errors
     /// 无权限返回 `Forbidden`，文档不存在返回 `NotFound`。
-    fn list_revisions(&self, doc_uuid: &DocUuid) -> Result<Vec<Revision>, CloudApiError>;
+    fn list_revisions(&self, doc_uuid: &DocUuid) -> Result<Vec<RevisionSummary>, CloudApiError>;
 
     /// 回滚到指定快照（`POST /api/v1/docs/{uuid}/revisions/{id}/restore`）。
     ///
