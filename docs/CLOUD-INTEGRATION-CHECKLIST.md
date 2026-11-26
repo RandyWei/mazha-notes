@@ -452,7 +452,8 @@ bash scripts/verify-local-only.sh
 
 ### C15 收费官方托管与免费自部署：同代码同格式、可完整迁出
 
-> 阶段：**后续阶段待验（C8 托管准备）**
+> 阶段：**C8 实现完成（0.1.144 / D138，产物已备；运营实例与迁出演练手工）**
+> 契约与运营文本见 [`HOSTING.md`](HOSTING.md)（Q9/Q10/Q8b）与 [`MIGRATION-DRILL.md`](MIGRATION-DRILL.md)。
 
 **怎么制造**
 
@@ -546,7 +547,7 @@ bash scripts/verify-local-only.sh
 - [ ] 保存联动：本地保存成功后尽力推送，失败只写状态栏中文诊断、保留 outbox 且不覆盖本地文件；400/409/413/429/503 文案可操作且不含 token/密码
 - [ ] 冲突与坏帧：过期基线 409 不静默覆盖；坏帧 400 零改动；回收站恢复冲突 409 不覆盖活文档
 - [ ] 传输映射：410 → `NotFound`、连接失败 → `Transport`(503)；`MAZHA_CLOUD_E2E_URL` 下 `cargo test -p mazha-cloud-http --test http_e2e -- --ignored` 全过
-- [ ] C15 托管与自部署同代码可迁出
+- [ ] C15 托管与自部署同代码可迁出（见下方 C15 运行时小节）
 
 ### C7 自部署加固（0.1.143 / D137，产物与单测已过，运行时待有 PG 机器手工）
 
@@ -558,5 +559,17 @@ bash scripts/verify-local-only.sh
 - [ ] 篡改 dump / 资产字节后 `mzctl verify` 失败；清单版本超上界、路径含 `..`/符号链接被拒绝；备份目录非空拒绝覆盖
 - [ ] 新机器 `mzctl restore` 后文档、附件、审计行数一致；回滚到旧镜像 + 旧备份可恢复
 - [ ] 限流并发压测（`config::tests::rate_limiter_never_oversells_under_contention`）全绿，突发额度不超发；`per_min=0` 关闭限流语义符合预期
+
+### C15 收费托管 / 免费自部署同代码可迁出（0.1.144 / D138，产物已备，运营实例与演练手工）
+
+> 阶段：**C8 实现完成（根 925 / 桌面 130 / L1–L7 PASS 9·FAIL 0）**；本机无真实托管实例，以下按 [`MIGRATION-DRILL.md`](MIGRATION-DRILL.md) 与 [`HOSTING.md`](HOSTING.md) 手工验收。
+
+- [ ] 同一镜像 / 二进制分别以 `MAZHA_CLOUD_HOSTED=false` 与 `true` 部署：建库、导入附件、开文档分享全可用；`/api/v1/instance` 的 `hosted` 只影响展示，功能与 wire 无差异（Q10）
+- [ ] 计费诊断：`mzctl bill starter|pro|self-hosted|auto` 按服务端 `usage_counts()` 输出中文用量与超额项；自部署档永不判超额，`auto` 推荐最小满足档位；不扣费、不写入、超额不静默丢数据
+- [ ] 数据隔离：跨用户改 `space_id` 越权被拒；附件按哈希猜取仍经文档权限判定；token / 密码 / 分享密钥不进日志、设置文件、`/metrics` 与备份清单
+- [ ] 路径 A：托管实例 `GET /api/v1/spaces/{id}/export` 取 ZIP → base64 填入 `POST /api/v1/import` 的 `zip` 字段，先 `dry_run=true` 再写入；文档正文（含中文/CRLF）、附件字节、`doc_uuid`、文件夹层级一致
+- [ ] 路径 B：`mzctl backup` + `verify` 后在新机器 `mzctl restore` + `check`，文档 / 资产 / 分享 / 历史行数一致；按 `doc_uuid` 抽查正文与附件，分享刷新取最新、回收站保留
+- [ ] 功能一致性抽查表（多级文件夹 / 正文同步 / 文档级分享 / 历史回收站 / 中文搜索）两端行为一致；撤销分享 410、`noindex`/CSP 行为一致
+- [ ] 运营文本落地：定价 / SLA ≥99.9% / 区域 / 隐私正式文本由运营与法务定稿；Q8b 名称与 Logo 商标申请另行推进；每季度做一次迁出演练并记入台账
 
 **收尾**：清理本机临时 token、临时配置与临时数据库；确认未把默认门禁绑定到真实公网或数据库。

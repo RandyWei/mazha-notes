@@ -21,6 +21,7 @@
 pub mod api_bridge;
 pub mod assets;
 pub mod auth;
+pub mod billing;
 pub mod config;
 pub mod error;
 pub mod http;

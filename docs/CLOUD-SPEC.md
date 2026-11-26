@@ -239,6 +239,8 @@ N1 实时多人光标/选区协作；N2 组织/团队/审批流；N3 首版云�
 | 附件 | `AssetStore` trait：`FsAssets` 默认（`data/assets/`），`S3Assets` 可选；不把附件塞进数据库大字段；按哈希去重并维护引用计数。 |
 | 运维命令 | `mzctl init` / `migrate` / `check` / `backup` / `verify` / `restore`（C7 实现，`init` 为 `migrate` 别名）；本地目录导入走 `POST /api/v1/import` API（C3），非独立 mzctl 子命令；**没有** `mzctl migrate-sync`，不读旧 `*.ws`。 |
 | 交付形态 | 单二进制 + `docker-compose.yml`；连接串等配置走环境变量；TLS 由反代终结；`/healthz`、`/metrics`（无 token）、结构化日志。 |
+| 免费自部署 | 代码 AGPL-3.0 开源，任何人可自行部署、修改、长期使用，**不收软件费用**；用户自担服务器、备份、升级与安全；须文档写明「定期备份 Postgres + assets」。 |
+| 收费官方托管 | 项目方运营的公网实例，按需付费免运维；与自部署**同一套代码与数据格式、同一功能**，必须提供完整导出（文档 + 附件 + `manifest.json`）以便随时迁出（D128）。定价、SLA、区域与隐私政策见 `docs/HOSTING.md`（Q9 / C8），**不做功能差异**（Q10）。 |
 
 ### 7.3 C7 自部署加固冻结（D137）
 
@@ -249,8 +251,16 @@ N1 实时多人光标/选区协作；N2 组织/团队/审批流；N3 首版云�
 - **限流并发**：进程内令牌桶由 `Mutex` 保护，8 线程争抢同一 key 时放行次数恰好等于突发容量；`per_min == 0` 表示关闭限流（此时不做令牌校验）。多实例部署由反代统一限流。
 - **部署产物**：多阶段 `Dockerfile`（编译阶段 Rust，运行阶段仅可执行 + CA 证书 + 非 root 用户）、仅回环端口映射的 `docker-compose.yml`（Postgres 16 命名卷 + 服务端健康依赖）、`.dockerignore`、`.env.example` 与 `docs/DEPLOY.md`（全新部署 / Caddy+Nginx TLS 反代 / 只增迁移升级 / 备份恢复 / 回滚 / 健康检查 / 迁出）。
 - **验收**：本机无真实 Postgres 与 `pg_dump`，备份运行时路径仅以纯 `ops` 单测 + 编译 / clippy 覆盖，C13 全新部署与备份恢复按 `docs/DEPLOY.md` 在有 PG 机器手工验收；根 fmt/clippy/test **919**、桌面 **130**、`verify-local-only.sh` PASS 9 / FAIL 0。
-| 免费自部署 | 代码 AGPL-3.0 开源，任何人可自行部署、修改、长期使用，**不收软件费用**；用户自担服务器、备份、升级与安全；须文档写明「定期备份 Postgres + assets」。 |
-| 收费官方托管 | 项目方运营的公网实例，按需付费免运维；与自部署**同一套代码与数据格式、同一功能**，必须提供完整导出（文档 + 附件 + `manifest.json`）以便随时迁出（D128）。定价、SLA、区域与隐私政策留 C8（Q9），**不做功能差异**（Q10）。 |
+
+### 7.4 C8 收费官方托管冻结（D138）
+
+- **功能一致（Q10）**：托管 = `MAZHA_CLOUD_HOSTED=true` 的自部署实例。`hosted` 只写入 `/api/v1/instance` 的展示字段与计量诊断，**不开启、不关闭任何功能**；同一镜像、同一数据格式、同一 wire。自部署免费、托管付费购买的是免运维 / 备份 / SLA / 支持，不是功能门。
+- **计量边界**：服务端 `billing.rs` 纯逻辑，不连支付 / 网络 / 数据库 / GUI；`PlanTier{SelfHosted, Starter, Pro}`、`PlanLimits` 与 `UsageCounts` 一一对应，`STARTER_LIMITS` / `PRO_LIMITS` 为建议上限（金额只在 `docs/HOSTING.md` 公布，不进 wire）；`meter(tier, &UsageCounts)` 按固定顺序产出 `Overage` 中文诊断，`recommend_tier` 推荐最小满足档位。**自部署档永不计量 / 判超额**；用量一律取服务端 `usage_counts()`，不信任客户端上报；超额只产诊断，不静默丢数据、不静默拒写。
+- **运维诊断**：`mzctl bill <self-hosted|starter|pro|auto>` 只读计量：连库取 `usage_counts()`、打印中文用量与超额项，不做扣费 / 写入；`auto` 按用量推荐档位。
+- **数据隔离**：所有端点服务端按 `user_id + role` 强制过滤；分享只绑 `doc_uuid`、token 只存 SHA-256、密码 Argon2id + 无状态签名 cookie；附件按哈希去重但字节读取仍经文档权限判定；写请求进程内令牌桶 + 反代统一限流；`/metrics` 不含凭据。
+- **运营文档**：`docs/HOSTING.md`（Q9 建议价 ¥29/¥99 月或 ¥290/¥990 年、区域 / SLA ≥99.9% / 每日备份保留 ≥30 天、隐私要点；Q8b 名称与 Logo 保留商标专用权，AGPL 不授予商标许可）与 `docs/MIGRATION-DRILL.md`（C15 迁出演练：整库 ZIP→导入与 `mzctl backup`→`restore` 两条路径，断言 `doc_uuid` / 附件哈希 / 分享 / 历史一致，季度演练）。价格与政策为运营建议值，正式文本由运营 / 法务定稿，**不改代码契约与 wire**。
+- **迁出接口口径**：整库导出 `GET /api/v1/spaces/{id}/export` 返回确定性 ZIP 字节（无 `format` 参数）；导入 `POST /api/v1/import` 为 JSON（`space_id` / `zip`: standard base64 / `policy`: `rename|overwrite|skip` / `dry_run`），**非 multipart**；`doc_uuid` 稳定，恢复 / 回滚 / 跨实例导入不漂移。
+- **验收**：计费纯逻辑 6 条无 DB / 网络单测；C15 迁出演练按 `docs/MIGRATION-DRILL.md` 由运营手工执行（本机无真实托管实例）；根 fmt/clippy/test **925**、桌面 **130**、`verify-local-only.sh` PASS 9 / FAIL 0。C0–C8 全部完成。
 
 ---
 
@@ -264,7 +274,7 @@ N1 实时多人光标/选区协作；N2 组织/团队/审批流；N3 首版云�
 
 ---
 
-## 9. 决策索引（D118–D131，供追溯）
+## 9. 决策索引（D118–D138，供追溯）
 
 | 决策 | 本契约落点 |
 | --- | --- |
@@ -282,3 +292,7 @@ N1 实时多人光标/选区协作；N2 组织/团队/审批流；N3 首版云�
 | D129 分享实时 | §6 |
 | D130 本地账号 | §4.1 |
 | D131 同步彻底舍弃 | §0 / §3 / §5 / §6 / §8 |
+| D132–D135 C0–C3 / C5 云空间实现 | §1–§7 |
+| D136 桌面门控 + HTTP 传输 | §7.2 |
+| D137 自部署加固 | §7.3 |
+| D138 收费托管准备 | §7.4 + `docs/HOSTING.md` / `docs/MIGRATION-DRILL.md` |
