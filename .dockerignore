@@ -1,0 +1,28 @@
+# 只让编译阶段看到根 workspace 需要的源码与清单；其它一律排除，缩小上下文并避免
+# 把本地密钥、数据库文件、备份产物拷进镜像。
+
+target/
+**/target/
+platforms/
+plugins/
+
+# 本地运行态数据：数据库、资产、备份、设置文件都不进镜像。
+data/
+*.db
+*.sqlite
+backups/
+*.dump
+.env
+.env.*
+!.env.example
+
+# Git 元数据与编辑器/系统噪声。
+.git/
+.gitignore
+.DS_Store
+**/.DS_Store
+
+# 文档与验收产物不参与编译。
+docs/
+*.md
+!Cargo.lock

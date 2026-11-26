@@ -1,0 +1,147 @@
+# 码札云空间自部署指南（C7）
+
+> 适用范围：**免费自部署** 与 **官方收费托管** 使用同一镜像、同一数据格式、同一套代码。
+> 本文只讲自部署（C7）；托管的计费 / SLA / 区域 / 隐私（Q9）在 C8 单独制定，不影响本文契约。
+> 契约来源：`SPEC.md` D137、`docs/CLOUD-SPEC.md` §7。
+
+## 0. 先决条件与安全边界
+
+- 服务端默认 `MAZHA_CLOUD_STORE=postgres`，数据库不可用时**直接退出**，不静默降级到内存后端。
+- 服务端只提供明文 HTTP；**公网访问必须经 TLS 反向代理**（§3），不要把 `8788` 直接暴露到公网。
+- 注册默认关闭（`MAZHA_CLOUD_REGISTRATION_ENABLED=false`）；首个管理员由引导流程或显式开启注册后创建。
+- 密码 / token / 分享密钥绝不写进备份清单、日志或设置文件；数据库密码只经 `PGPASSWORD` 传给 `pg_dump` / `pg_restore`。
+- 桌面端 Local-only 模式（未配置 `cloud_server_url`）**零云请求**，本文所有部署操作与本地编辑器无关。
+
+## 1. 全新机器：docker-compose 一条命令启动
+
+```bash
+git clone <仓库地址> mazha-notes && cd mazha-notes
+cp .env.example .env
+# 编辑 .env，填入两个强随机值（openssl rand -hex 24）
+docker compose up -d --build
+docker compose logs -f server      # 看到「已启动」即成功
+curl http://127.0.0.1:8788/healthz  # 应返回 200
+```
+
+compose 已包含：
+
+- `db`：`postgres:16-alpine`，数据落在命名卷 `pgdata`；不映射宿主端口，仅同网络内可达，带 `pg_isready` 健康检查。
+- `server`：本仓库 `Dockerfile` 构建的多阶段镜像，只绑定 `127.0.0.1:8788`，资产落在命名卷 `assdata`。
+- 服务端启动时会**自动幂等执行全部只增迁移**（001–004），无需手动 init；需要手动诊断时用 `mzctl`（§5）。
+
+也可以用单二进制部署（不走 Docker）：安装 PostgreSQL 15+，然后：
+
+```bash
+cargo build --release -p mazha-cloud-server   # 产出 target/release/mazha-cloud-server 与 mzctl
+export MAZHA_CLOUD_DATABASE_URL='postgres://mazha:<密码>@127.0.0.1:5432/mazha'
+export MAZHA_CLOUD_BIND='127.0.0.1:8788'
+export MAZHA_CLOUD_DATA_DIR='./data'
+./target/release/mazha-cloud-server
+```
+
+完整环境变量见 `docs/CLOUD-SPEC.md` §7 与 `crates/mazha-cloud-server/src/config.rs`；`MAZHA_CLOUD_HOSTED` 只影响实例发现展示字段，不改变功能或数据格式。
+
+## 2. 迁移与升级（只增不删）
+
+- 迁移脚本位于 `crates/mazha-cloud-server/migrations/`（001–004），全部 `IF NOT EXISTS` + `ON CONFLICT`，重复执行幂等；**只增表/索引/列，不删列、不改既有数据**。
+- 升级步骤：备份（§4）→ 拉取新代码 → `docker compose up -d --build`（或替换二进制并重启）。服务端启动自动迁移；也可先手动确认：
+
+```bash
+docker compose exec server mzctl migrate     # 幂等；init 为同义别名
+docker compose exec server mzctl check       # 打印已登记版本、各表行数、资产目录
+```
+
+- 旧客户端至少兼容两个 API 版本；实例发现 `/api/v1/instance` 声明 `version` / `content_protocol` / `capabilities`，客户端据此判断兼容性。
+
+## 3. TLS 反向代理（必须）
+
+服务端不内置 TLS。以下两例把公网 HTTPS 终结在反代，再回源到 `127.0.0.1:8788`。
+
+**Caddy（自动申请 Let's Encrypt 证书）**：
+
+```
+cloud.example.com {
+    reverse_proxy 127.0.0.1:8788
+}
+```
+
+**Nginx**：
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name cloud.example.com;
+    ssl_certificate     /etc/letsencrypt/live/cloud.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/cloud.example.com/privkey.pem;
+    client_max_body_size 40m;   # 略大于 MAZHA_CLOUD_MAX_UPLOAD_BYTES（默认 32 MiB）
+    location / {
+        proxy_pass http://127.0.0.1:8788;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+反代需透传 `X-Forwarded-For` / `X-Real-IP`（限流在缺认证时按客户端 IP 分桶）；把 compose 的 `ports` 保持回环绑定，只让反代进程访问该端口。
+
+## 4. 备份与恢复
+
+备份 = Postgres 自定义格式转储 + 资产目录逐字节副本 + 带 SHA-256 的清单。凭据只经环境变量传递，清单不含任何密码 / 连接串。
+
+```bash
+# 备份到新目录（已存在且非空会拒绝覆盖，避免混入旧文件）
+docker compose exec server mzctl backup /app/data/backups/2026-11-26
+
+# 纯校验，不需要数据库
+docker compose exec server mzctl verify /app/data/backups/2026-11-26
+
+# 恢复到目标实例：先校验清单，再 pg_restore 并复制资产
+docker compose exec server mzctl restore /app/data/backups/2026-11-26
+docker compose exec server mzctl check
+```
+
+备份目录布局：
+
+```
+backup-manifest.json   # 版本、创建时间、dump 摘要、资产相对路径→SHA-256、工具版本
+database.dump          # pg_dump --format=custom
+assets/<hash[0..2]>/<hash>   # 内容寻址资产副本
+```
+
+- `verify` 逐字节比对 dump 与清单列出的每个资产；清单格式版本高于工具支持范围时拒绝恢复。
+- 备份目录里多出的资产文件不影响校验（允许运行中备份后新增写），但清单列出的文件缺失或篡改一定失败。
+- 建议定时把备份目录 `tar` 后异地留存；文档与附件需一起备份，缺一不可。
+
+## 5. 运维命令一览
+
+| 命令 | 作用 | 是否连库 |
+| --- | --- | --- |
+| `mzctl init` / `mzctl migrate` | 幂等执行只增迁移并打印已登记版本 | 是 |
+| `mzctl check` | 只读诊断：迁移版本、核心表行数、资产目录 | 是 |
+| `mzctl backup <目录>` | 导出 dump + 资产副本 + 清单，随后自校验 | 是 |
+| `mzctl verify <目录>` | 纯校验备份完整性 | 否 |
+| `mzctl restore <目录>` | 校验后恢复数据库与资产 | 是 |
+
+依赖外部 `pg_dump` / `pg_restore`（镜像运行阶段默认不含；可 `apt-get install postgresql-client` 或用宿主工具对挂载卷操作）。无真实 Postgres 的环境中，`ops` 模块的清单 / 摘要 / 脱敏逻辑有纯 Rust 单测覆盖，不依赖数据库。
+
+## 6. 回滚
+
+1. 停写：暂停客户端推送（或在反代层暂时拒绝写请求）。
+2. 恢复旧版本代码（镜像 tag 或二进制），保持数据卷不变。
+3. 如需回退数据，用目标时间点的备份执行 `mzctl restore`，再 `mzctl check` 核对行数。
+4. 由于迁移只增不删，旧代码读取新版本库通常安全；若版本跨度大，先在预发环境验证。
+
+## 7. 健康检查与监控
+
+- `GET /healthz`：存活探针（200）。
+- `GET /metrics`：纯文本 `mazha_cloud_up 1`，**不含任何凭据或业务数据**。
+- 限流：写请求按认证用户（否则 IP）进程内令牌桶，超限 429 + `Retry-After`；多实例部署应在反代层做统一限流（进程内桶不跨实例共享）。
+- 并发安全：限流桶由 `Mutex` 保护，压测验证突发额度在多线程争抢下不被突破。
+
+## 8. 迁出（为 C8 托管对等准备）
+
+- 文档与正文可通过导出接口按 `doc_uuid` 逐篇导出（HTML / PDF / DOCX / EPUB），整库可导出带 manifest 的 ZIP（含附件）。
+- 附件按内容寻址，导入时改写链接为 `/assets/<hash>`；`doc_uuid` 稳定，恢复 / 回滚不漂移。
+- 用 `mzctl backup` 得到的转储 + 资产副本可在全新机器 `mzctl restore`，实现完整迁出，不锁数据、不锁功能。

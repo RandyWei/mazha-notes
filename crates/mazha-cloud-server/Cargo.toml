@@ -37,3 +37,5 @@ ammonia = "4"
 time = "0.3"
 
 [dev-dependencies]
+# C7 备份/校验单测需要临时目录，独立于真实 Postgres 与公网资源。
+tempfile = "3"

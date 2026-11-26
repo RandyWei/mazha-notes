@@ -25,6 +25,7 @@ pub mod config;
 pub mod error;
 pub mod http;
 pub mod model;
+pub mod ops;
 pub mod pg;
 pub mod share_page;
 pub mod store;

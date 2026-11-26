@@ -338,6 +338,44 @@ mod tests {
         assert!(!cloned.check("用户-乙", 61_000, 1, 1));
     }
 
+    /// 并发压测：同一 key 的突发额度在多线程争抢下也不得被突破。
+    ///
+    /// C7 部署加固要求限流在真实并发下可靠；这里用 8 线程各抢 4 次，
+    /// 总放行次数必须恰好等于突发容量，验证 Mutex 保护下的令牌桶不会超发。
+    #[test]
+    fn rate_limiter_never_oversells_under_contention() {
+        const CAPACITY: u64 = 8;
+        let limiter = RateLimiter::default();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let allowed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let limiter = limiter.clone();
+                let barrier = barrier.clone();
+                let allowed = allowed.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..4 {
+                        // 固定同一毫秒：桶内令牌不补充（per_min 必须非 0，0 表示关闭限流），
+                        // 因此恰好只能放行 CAPACITY 次，其余应被拒绝。
+                        if limiter.check("并发用户", 1_000, CAPACITY, 60) {
+                            allowed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("压测线程不应 panic");
+        }
+        assert_eq!(
+            allowed.load(std::sync::atomic::Ordering::Relaxed),
+            CAPACITY,
+            "并发不得突破突发容量"
+        );
+    }
+
     /// 配置相等性忽略限流器的运行时状态，只比较静态字段。
     #[test]
     fn config_equality_ignores_limiter_state() {
