@@ -92,6 +92,8 @@ impl From<CloudApiError> for CloudError {
             CloudApiError::Conflict(message) => Self::Conflict(message),
             CloudApiError::PayloadTooLarge(message) => Self::TooLarge(message),
             CloudApiError::RateLimited(message) => Self::TooManyRequests(message),
+            // 客户端专用的传输错误服务端不会收到；仅为穷尽匹配，按存储/内部错误记录。
+            CloudApiError::Transport(message) => Self::Storage(message),
         }
     }
 }

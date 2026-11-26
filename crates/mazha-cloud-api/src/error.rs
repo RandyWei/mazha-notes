@@ -38,13 +38,20 @@ pub enum CloudApiError {
     /// 429：请求被限流。
     #[error("请求过于频繁：{0}")]
     RateLimited(String),
+
+    /// 客户端专用：网络不可达、超时或响应解码失败（D136）。
+    ///
+    /// 服务端永远不会返回该错误；它只由客户端 HTTP 适配器在本地诊断时构造。
+    #[error("网络或数据格式错误：{0}")]
+    Transport(String),
 }
 
 impl CloudApiError {
     /// 把错误映射为 CLOUD-SPEC §4.4 冻结的 HTTP 状态码。
     ///
-    /// 参数 `self` 为待映射的错误；返回值为 400/401/403/404/409/413/429
-    /// 之一。该映射是纯函数，调用方（HTTP 层）不得自行改写。
+    /// 参数 `self` 为待映射的错误；返回值为 400/401/403/404/409/413/429/503
+    /// 之一（503 仅客户端 `Transport` 使用）。该映射是纯函数，调用方（HTTP 层）
+    /// 不得自行改写。
     #[must_use]
     pub fn status_code(&self) -> u16 {
         match self {
@@ -55,6 +62,7 @@ impl CloudApiError {
             Self::Conflict(_) => 409,
             Self::PayloadTooLarge(_) => 413,
             Self::RateLimited(_) => 429,
+            Self::Transport(_) => 503,
         }
     }
 }
@@ -77,6 +85,7 @@ mod tests {
         assert_mapping(&CloudApiError::Conflict("revision 过期".into()), 409);
         assert_mapping(&CloudApiError::PayloadTooLarge("附件 5MiB".into()), 413);
         assert_mapping(&CloudApiError::RateLimited("稍后重试".into()), 429);
+        assert_mapping(&CloudApiError::Transport("连接失败".into()), 503);
     }
 
     #[test]

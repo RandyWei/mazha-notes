@@ -259,6 +259,19 @@ impl InMemoryCloudStore {
             .lock()
             .map_err(|_| CloudError::Storage("内存分享存储锁已中毒".to_owned()))
     }
+
+    /// 单测专用：直接改写过期时间，避免测试依赖真实时间流逝（sleep）。
+    #[cfg(test)]
+    pub(crate) fn set_share_expires_at(
+        &self,
+        token_hash: &str,
+        expires_at: Option<i64>,
+    ) -> Result<()> {
+        let mut shares = self.lock_shares()?;
+        let share = shares.get_mut(token_hash).ok_or(CloudError::NotFound)?;
+        share.expires_at = expires_at;
+        Ok(())
+    }
 }
 
 impl CloudStore for InMemoryCloudStore {

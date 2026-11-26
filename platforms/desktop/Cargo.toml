@@ -15,6 +15,10 @@ mazha-core = { path = "../../crates/mazha-core" }
 mazha-md = { path = "../../crates/mazha-md" }
 # 存储抽象（Workspace/FileSystemProvider/DocPath/WatchEvent）
 mazha-store = { path = "../../crates/mazha-store" }
+# 云空间契约 / 同步 HTTP 传输 / 本地三文件状态（C6，D136）
+mazha-cloud-api = { path = "../../crates/mazha-cloud-api" }
+mazha-cloud-http = { path = "../../crates/mazha-cloud-http" }
+mazha-cloud-local = { path = "../../crates/mazha-cloud-local" }
 # PDF 导出
 mazha-export = { path = "../../crates/mazha-export" }
 # 文件对话框
@@ -39,6 +43,8 @@ mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 smallvec = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# 云空间会话令牌：macOS 系统钥匙串读写（D136，见 `src/cloud_token.rs`）
+security-framework = "3"
 # 中文斜体合成倾斜：取 CoreText 字形轮廓 → 剪切 → 自绘（见 `src/oblique.rs`）
 core-text = "21"
 core-graphics = "0.24"

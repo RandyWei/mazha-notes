@@ -1,0 +1,19 @@
+[package]
+name = "mazha-cloud-http"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "AGPL-3.0-or-later"
+description = "码札云空间同步 HTTP 传输层：ureq 实现 CloudClient（C6，无 GUI/async）"
+
+[dependencies]
+mazha-cloud-api = { path = "../mazha-cloud-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", features = ["json"] }
+
+[dev-dependencies]
+base64 = "0.22"
+
+[lints]
+workspace = true
