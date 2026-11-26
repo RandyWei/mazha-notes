@@ -53,6 +53,64 @@ impl PgStore {
         Ok(())
     }
 
+    /// 只读诊断：返回已登记的迁移版本（升序），不执行任何写入。
+    ///
+    /// `mzctl check` 用它判断实例是否已迁移；表不存在时返回空列表，
+    /// 由调用方给出「请先执行 mzctl migrate」的中文提示。
+    ///
+    /// # Errors
+    /// 连接异常或查询失败时返回存储错误。
+    pub fn applied_migrations(&self) -> Result<Vec<i32>> {
+        let mut client = self.lock()?;
+        let exists: Option<i32> = client
+            .query_opt(
+                "SELECT 1 FROM information_schema.tables WHERE table_name = 'schema_migrations'",
+                &[],
+            )?
+            .map(|_| 1);
+        if exists.is_none() {
+            return Ok(Vec::new());
+        }
+        let rows = client.query(
+            "SELECT version FROM schema_migrations ORDER BY version",
+            &[],
+        )?;
+        Ok(rows.iter().map(|row| row.get::<_, i32>(0)).collect())
+    }
+
+    /// 只读诊断：返回核心表的行数，供备份前后比对与部署健康检查。
+    ///
+    /// 表名硬编码在服务端侧，不接受外部输入，避免诊断接口变成任意表读取入口。
+    ///
+    /// # Errors
+    /// 表缺失或查询失败时返回存储错误。
+    pub fn table_counts(&self) -> Result<std::collections::BTreeMap<String, i64>> {
+        const TABLES: [&str; 14] = [
+            "users",
+            "credentials",
+            "device_codes",
+            "spaces",
+            "space_members",
+            "folders",
+            "documents",
+            "doc_bodies",
+            "audit_log",
+            "trash",
+            "idempotency",
+            "assets",
+            "shares",
+            "revisions",
+        ];
+        let mut client = self.lock()?;
+        let mut counts = std::collections::BTreeMap::new();
+        for table in TABLES {
+            // 表名来自上面的常量白名单，直接拼进 SQL 不会引入注入。
+            let row = client.query_one(&format!("SELECT COUNT(*) FROM {table}"), &[])?;
+            counts.insert(table.to_owned(), row.get::<_, i64>(0));
+        }
+        Ok(counts)
+    }
+
     /// 加锁并把锁中毒转换为存储错误。
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Client>> {
         self.client

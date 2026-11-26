@@ -237,8 +237,18 @@ N1 实时多人光标/选区协作；N2 组织/团队/审批流；N3 首版云�
 | 数据库 | `CloudStore` trait：`PostgresStore` **默认**（正文帧 `bytea`，搜索/FTS 与审计走索引）；`SqliteStore` **仅供本地开发自测**，不进部署主路径（D125 / N8）。 |
 | schema | 迁移**只增不删**；`mzctl migrate` 管理版本；旧客户端至少兼容两个 API 版本；实例发现接口声明能力（规划 §8）。 |
 | 附件 | `AssetStore` trait：`FsAssets` 默认（`data/assets/`），`S3Assets` 可选；不把附件塞进数据库大字段；按哈希去重并维护引用计数。 |
-| 运维命令 | `mzctl init` / `migrate` / `import-local --from <目录> --to <知识库>` / `backup` / `restore`；**没有** `mzctl migrate-sync`，不读旧 `*.ws`。 |
+| 运维命令 | `mzctl init` / `migrate` / `check` / `backup` / `verify` / `restore`（C7 实现，`init` 为 `migrate` 别名）；本地目录导入走 `POST /api/v1/import` API（C3），非独立 mzctl 子命令；**没有** `mzctl migrate-sync`，不读旧 `*.ws`。 |
 | 交付形态 | 单二进制 + `docker-compose.yml`；连接串等配置走环境变量；TLS 由反代终结；`/healthz`、`/metrics`（无 token）、结构化日志。 |
+
+### 7.3 C7 自部署加固冻结（D137）
+
+- **备份格式 v1**：目录含 `backup-manifest.json`（`format_version`/`created_at`/`database_dump_sha256`/`assets: BTreeMap<相对路径, SHA-256>`/`tool_version`，**不含任何凭据或连接串**）+ `database.dump`（`pg_dump --format=custom`）+ `assets/<hash[0..2]>/<hash>` 逐字节副本。清单字段以字典序输出保证确定性；格式版本高于工具上界时拒绝恢复。
+- **校验**：`mzctl verify` 纯文件校验，逐字节比对 dump 与清单列出的每个资产 SHA-256；清单相对路径只含常规组件，拒绝 `..`/绝对/符号链接；备份目录非空拒绝覆盖；允许备份后新增的资产文件（不属本次清单）。
+- **凭据边界**：`split_database_url` 拆出不含密码的 URL 供命令行使用，密码只写入 `PGPASSWORD` 环境变量传给 `pg_dump`/`pg_restore`；所有诊断输出经 `redact_database_url` 显示为 `user:***@host`。
+- **迁移诊断**：`PgStore::applied_migrations()` / `table_counts()` 只读，表名来自 14 张核心表常量白名单，不接受外部输入；`mzctl check` 用它输出版本、行数与资产目录。
+- **限流并发**：进程内令牌桶由 `Mutex` 保护，8 线程争抢同一 key 时放行次数恰好等于突发容量；`per_min == 0` 表示关闭限流（此时不做令牌校验）。多实例部署由反代统一限流。
+- **部署产物**：多阶段 `Dockerfile`（编译阶段 Rust，运行阶段仅可执行 + CA 证书 + 非 root 用户）、仅回环端口映射的 `docker-compose.yml`（Postgres 16 命名卷 + 服务端健康依赖）、`.dockerignore`、`.env.example` 与 `docs/DEPLOY.md`（全新部署 / Caddy+Nginx TLS 反代 / 只增迁移升级 / 备份恢复 / 回滚 / 健康检查 / 迁出）。
+- **验收**：本机无真实 Postgres 与 `pg_dump`，备份运行时路径仅以纯 `ops` 单测 + 编译 / clippy 覆盖，C13 全新部署与备份恢复按 `docs/DEPLOY.md` 在有 PG 机器手工验收；根 fmt/clippy/test **919**、桌面 **130**、`verify-local-only.sh` PASS 9 / FAIL 0。
 | 免费自部署 | 代码 AGPL-3.0 开源，任何人可自行部署、修改、长期使用，**不收软件费用**；用户自担服务器、备份、升级与安全；须文档写明「定期备份 Postgres + assets」。 |
 | 收费官方托管 | 项目方运营的公网实例，按需付费免运维；与自部署**同一套代码与数据格式、同一功能**，必须提供完整导出（文档 + 附件 + `manifest.json`）以便随时迁出（D128）。定价、SLA、区域与隐私政策留 C8（Q9），**不做功能差异**（Q10）。 |
 

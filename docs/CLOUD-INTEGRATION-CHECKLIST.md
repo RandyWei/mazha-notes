@@ -417,20 +417,21 @@ bash scripts/verify-local-only.sh
 
 ### C13 自部署升级 / Postgres schema 迁移 / 备份恢复
 
-> 阶段：**后续阶段待验（C7 自部署 hardening）**
+> 阶段：**C7 实现完成（0.1.143 / D137，产物与单测已过；本机无真实 PG/`pg_dump`，以下运行时项待有 PG 机器手工验收）**
 
 **怎么制造**
 
-1. 全新机器按部署文档用单二进制 + `docker-compose.yml` 启动；执行 `mzctl init` / `mzctl migrate` 升级一次。
-2. `mzctl backup` 后在新机器 `mzctl restore`，比对文档、附件与审计。
+1. 全新机器按 [`DEPLOY.md`](DEPLOY.md) 用单二进制 + `docker-compose.yml` 启动（`.env` 填强随机密码）；用 `curl /healthz` 确认存活。执行 `mzctl init` / `mzctl migrate` 升级一次（服务端启动亦会自动幂等迁移），`mzctl check` 读版本与行数。
+2. `mzctl backup <目录>` 后用 `mzctl verify <目录>` 纯校验，再到新机器 `mzctl restore <目录>`，比对文档、附件与审计行数。
+3. 篡改 `database.dump` 或任一资产字节后 `mzctl verify` 必须失败；清单版本超上界、路径含 `..`/符号链接必须拒绝。
 
 **期望现象**
 
-- 免费自部署功能完整；schema 迁移只增不删、旧客户端至少兼容两个 API 版本；备份含 Postgres 转储 + 附件目录一致性快照；新机器数据与附件一致；文档写明「定期备份 Postgres + assets」。
+- 免费自部署功能完整；schema 迁移只增不删、旧客户端至少兼容两个 API 版本；备份含 Postgres 转储 + 附件目录一致性副本 + 带 SHA-256 的清单（无凭据）；新机器数据与附件一致；文档写明「定期备份 Postgres + assets」；密码只经 `PGPASSWORD` 传递，进程命令行与清单均不含密码。
 
 **失败判定**
 
-- 无法全新部署、迁移删列/丢数据、备份缺附件、恢复后数据不一致 → C13 失败。
+- 无法全新部署、迁移删列/丢数据、备份缺附件、恢复后数据不一致、篡改校验仍通过、清单泄露密码 → C13 失败。
 
 ### C14 配额 / 限流 / 坏请求 / 坏帧：4xx 与诊断文案
 
@@ -546,5 +547,16 @@ bash scripts/verify-local-only.sh
 - [ ] 冲突与坏帧：过期基线 409 不静默覆盖；坏帧 400 零改动；回收站恢复冲突 409 不覆盖活文档
 - [ ] 传输映射：410 → `NotFound`、连接失败 → `Transport`(503)；`MAZHA_CLOUD_E2E_URL` 下 `cargo test -p mazha-cloud-http --test http_e2e -- --ignored` 全过
 - [ ] C15 托管与自部署同代码可迁出
+
+### C7 自部署加固（0.1.143 / D137，产物与单测已过，运行时待有 PG 机器手工）
+
+> 阶段：**C7 实现完成（根 919 / 桌面 130 / L1–L7 PASS 9·FAIL 0）**；本机无真实 Postgres / `pg_dump`，以下运行时项按 [`DEPLOY.md`](DEPLOY.md) 手工验收。
+
+- [ ] 全新机器 `cp .env.example .env`（填强随机密码）后 `docker compose up -d --build`，`curl /healthz` 返回 200；`mzctl init|migrate` 幂等、`mzctl check` 输出版本与 14 张表行数
+- [ ] 经 Caddy/Nginx TLS 反代访问公网域名生效；服务端端口仅回环绑定，未直接暴露公网
+- [ ] `mzctl backup` 生成清单 + dump + 资产副本，`mzctl verify` 通过；清单不含密码/连接串，`pg_dump` 命令行与进程环境外无密码泄露（核对 `/proc`/日志）
+- [ ] 篡改 dump / 资产字节后 `mzctl verify` 失败；清单版本超上界、路径含 `..`/符号链接被拒绝；备份目录非空拒绝覆盖
+- [ ] 新机器 `mzctl restore` 后文档、附件、审计行数一致；回滚到旧镜像 + 旧备份可恢复
+- [ ] 限流并发压测（`config::tests::rate_limiter_never_oversells_under_contention`）全绿，突发额度不超发；`per_min=0` 关闭限流语义符合预期
 
 **收尾**：清理本机临时 token、临时配置与临时数据库；确认未把默认门禁绑定到真实公网或数据库。
