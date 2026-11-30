@@ -201,3 +201,37 @@ curl http://127.0.0.1:8788/api/v1/instance   # hosted=false、content_protocol�
 ```
 
 注意：**所有写请求（POST / PATCH / DELETE）必须带 `Idempotency-Key` 请求头**，包括 `auth/register`、`auth/login`。重复运行验收脚本时要用时间戳生成唯一的 key 与 slug，否则会命中幂等缓存或触发 `conflict`。本次实测 23 项检查全部通过（健康 / 实例 / 指标、登录、知识库与多级文件夹、中文导入与 dry-run、中文搜索、导出 roundtrip、文档级分享的 CSP 与 `noindex`、用量、历史 / 回收站、4xx 诊断）。
+
+### 9.6 备份 / 恢复：pg 客户端大版本必须匹配服务端
+
+`mzctl backup/restore` 直接调用系统 PATH 里的 `pg_dump` / `pg_restore`，而镜像运行阶段**默认不含**这些工具（见 §5）。在容器内安装时务必让客户端大版本与数据库服务端匹配（本例服务端为 `postgres:16-alpine`）：
+
+- 在 Debian 13（如临时用的 `rust:1-slim`）上 `apt-get install postgresql-client` 默认装 **PG17**。PG17 的 `pg_dump` 会把 `SET transaction_timeout = 0;`（PG17 新增参数）写进 dump，PG16 服务端 `pg_restore` 时报 `unrecognized configuration parameter "transaction_timeout"` 并以退出码 1 中止，`mzctl` 随即判恢复失败（此时库可能已被部分改写）。
+- 正解是从 pgdg 源装匹配版本并把二进制链到 PATH（容器内需 `root` 执行）：
+
+```bash
+# 前提：已 curl 官方 key 到 /usr/share/keyrings/postgresql.gpg，并加入 trixie-pgdg 源
+apt-get install -y postgresql-client-16
+ln -sf /usr/lib/postgresql/16/bin/pg_dump  /usr/local/bin/pg_dump
+ln -sf /usr/lib/postgresql/16/bin/pg_restore /usr/local/bin/pg_restore
+```
+
+- 正式 `debian:bookworm-slim` 运行阶段默认 PG15 客户端，对 PG16 服务端无此问题；本坑仅在临时改用 `rust:1-slim`（trixie）时出现。
+- 判定"版本错配"而非项目 bug：`pg_restore -f - <dump> | grep transaction_timeout` 命中即证。
+
+### 9.7 运维验收实测结果（同一台远程机器）
+
+在真实 Postgres 上完成 C7 运维项，`mzctl` 全部通过：
+
+| 项 | 结果 |
+| --- | --- |
+| `mzctl migrate` 连跑两次 | 幂等，均登记版本 1–4 |
+| `mzctl check` | 打印 1–4 与 14 张表行数，连接串脱敏 `***` |
+| `backup` → `verify` | 清单 version 1 + dump SHA-256 + 资产副本，`verify` 通过 |
+| 清单泄露检查 | 无密码 / 连接串 / 凭据 |
+| 篡改 `database.dump` 一字节后 `verify` | 报「摘要不匹配」并退出码 1 |
+| 备份目录非空时重跑 `backup` | 拒绝覆盖 |
+| 归档一个空间（spaces 3→2）后 `restore` | 精确恢复到 3/3，退出码 0 |
+| `mzctl bill self-hosted\|starter\|pro\|auto` | 只读中文用量，`auto` 推荐最小档（starter） |
+| `GET /metrics` / `/healthz` | `mazha_cloud_up 1`（无凭据）/ `{"status":"ok"}` |
+| 限流压测单测 | `rate_limiter_never_oversells_under_contention` 通过（本地纯逻辑） |
