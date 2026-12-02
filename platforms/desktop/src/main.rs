@@ -160,6 +160,8 @@ struct Palette {
     border: Hsla,
     /// 背景。
     background: Hsla,
+    /// 浮层/面板底色（不透明，与页面背景区分）。
+    panel_bg: Hsla,
     /// 弱底色（图片占位、表格/图表块背景）。
     subtle: Hsla,
     /// 行内代码底色（经 `TextRun.background_color` 由 gpui 逐视觉行绘制）。
@@ -230,6 +232,8 @@ impl Palette {
             accent: theme.accent,
             border: theme.border,
             background: theme.background,
+            // 浮层面板底色：使用不透明 secondary，保证与页面背景有对比。
+            panel_bg: theme.secondary,
             // 弱底色：取 muted 的低透明度版本，深浅主题都可见
             subtle: Hsla {
                 a: 0.25,
@@ -281,6 +285,7 @@ impl Palette {
             accent: fg,
             border: fg,
             background: fg,
+            panel_bg: fg,
             subtle: fg,
             code_bg: fg,
             code_block_bg: fg,
@@ -2538,6 +2543,8 @@ struct WorkspaceSearchState {
     skipped: usize,
     /// 是否因结果上限被截断。
     truncated: bool,
+    /// IME 组合区间（query 内 UTF-8 字节）；无组合时为 None。
+    marked: Option<Range<usize>>,
 }
 
 /// 全工作区搜索的一条命中（带文件信息，供 UI 与跳转使用）。
@@ -2567,6 +2574,27 @@ struct PaletteState {
     query: String,
     /// 当前选中项下标（过滤后列表内）。
     selected: usize,
+    /// IME 组合区间（query 内 UTF-8 字节）；无组合时为 None。
+    marked: Option<Range<usize>>,
+    /// 命令列表滚动句柄（方向键选中时滚动跟随）。
+    scroll: gpui::ScrollHandle,
+}
+
+/// 云空间登录弹窗状态（命令面板“登录云空间”触发）。
+#[derive(Default)]
+struct CloudLoginDialogState {
+    /// 弹窗是否展开。
+    open: bool,
+    /// 用户名输入。
+    username: String,
+    /// 密码输入（明文仅驻留内存，渲染时掩码）。
+    password: String,
+    /// `true` = 焦点在密码框；`false` = 焦点在用户名框。
+    focus_password: bool,
+    /// 表单内联错误提示。
+    error: String,
+    /// IME 组合区间（当前焦点字段 UTF-8 字节）；无组合时为 None。
+    marked: Option<Range<usize>>,
 }
 
 /// 命令面板条目：标题 + 快捷键提示 + 动作标签。
@@ -2782,17 +2810,6 @@ fn init_cloud_session(settings: &Settings) -> Option<CloudSession> {
             None
         }
     }
-}
-
-/// 把命令面板输入解析为「用户名 密码」；多余空白按分隔符处理，密码不回显。
-fn parse_cloud_credentials(query: &str) -> Option<(&str, &str)> {
-    let mut parts = query.split_whitespace();
-    let username = parts.next()?;
-    let password = parts.next()?;
-    if parts.next().is_some() || username.is_empty() || password.is_empty() {
-        return None;
-    }
-    Some((username, password))
 }
 
 /// 按本地文件路径从云会话状态中找已绑定的 `doc_uuid`（纯查表，不访问网络）。
@@ -3244,6 +3261,8 @@ struct DocView {
     cloud_session: Option<CloudSession>,
     /// 云操作结果的中文提示，直接显示在状态栏。
     cloud_notice: String,
+    /// 云空间登录弹窗（命令面板触发，避免凭据写入命令查询）。
+    cloud_login_dialog: CloudLoginDialogState,
     #[allow(dead_code)]
     tabs: Vec<Tab>,
     #[allow(dead_code)]
@@ -3312,6 +3331,10 @@ struct DocView {
     find: FindState,
     /// 全工作区搜索状态（`Cmd+Shift+F` 展开，D40）。
     workspace_search: WorkspaceSearchState,
+    /// 全工作区搜索防抖序号：仅最新一次搜索结果可写回。
+    workspace_search_seq: usize,
+    /// 全工作区搜索后台任务（防抖 + 后台扫描）。
+    _workspace_search_task: Task<()>,
     /// 工作区根（文件树）
     workspace_root: Option<PathBuf>,
     /// Workspace（本地文件系统）
@@ -3470,6 +3493,7 @@ impl DocView {
         Self {
             cloud_session,
             cloud_notice: String::new(),
+            cloud_login_dialog: CloudLoginDialogState::default(),
             tabs: vec![t],
             active: 0,
             path: path.cloned(),
@@ -3500,6 +3524,8 @@ impl DocView {
             highlighter: None,
             find: FindState::default(),
             workspace_search: WorkspaceSearchState::default(),
+            workspace_search_seq: 0,
+            _workspace_search_task: Task::ready(()),
             workspace_root: ws_root,
             workspace: ws,
             tree_open: true,
@@ -3559,6 +3585,79 @@ impl DocView {
         if let Err(error) = self.settings.save() {
             eprintln!("保存外观设置失败：{error}");
         }
+    }
+
+    /// 打开云空间登录弹窗（凭据不走命令面板查询，避免误触发和泄露）。
+    fn open_cloud_login_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cmd_palette.open = false;
+        self.workspace_search.open = false;
+        self.find.open = false;
+        self.cloud_login_dialog.open = true;
+        self.cloud_login_dialog.username.clear();
+        self.cloud_login_dialog.password.clear();
+        self.cloud_login_dialog.focus_password = false;
+        self.cloud_login_dialog.error.clear();
+        self.cloud_login_dialog.marked = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// 关闭云空间登录弹窗。
+    fn close_cloud_login_dialog(&mut self, cx: &mut Context<Self>) {
+        self.cloud_login_dialog.open = false;
+        self.cloud_login_dialog.password.clear();
+        self.cloud_login_dialog.error.clear();
+        self.cloud_login_dialog.marked = None;
+        cx.notify();
+    }
+
+    /// 提交云空间登录；成功后保存令牌、初始化会话并刷新。
+    fn submit_cloud_login_dialog(&mut self, cx: &mut Context<Self>) {
+        let username = self.cloud_login_dialog.username.trim().to_owned();
+        let password = self.cloud_login_dialog.password.clone();
+        if username.is_empty() || password.is_empty() {
+            self.cloud_login_dialog.error = "请输入用户名和密码".to_owned();
+            cx.notify();
+            return;
+        }
+        let client = HttpClient::new(self.settings.cloud_server_url.clone());
+        match client.login(&LoginRequest {
+            username: username.clone(),
+            password: password.clone(),
+        }) {
+            Ok(issued) => {
+                let store = CloudTokenStore::new("icu.bughub.app.mazha");
+                if let Err(error) = store.save(&issued.token) {
+                    self.cloud_login_dialog.error = format!("保存云令牌失败：{error}");
+                    cx.notify();
+                    return;
+                }
+                let authed = HttpClient::new(self.settings.cloud_server_url.clone())
+                    .with_token(issued.token);
+                let root = std::env::current_dir()
+                    .unwrap_or_default()
+                    .join(".mazha-cloud");
+                match CloudSession::new(Box::new(authed), &root, &username) {
+                    Ok(mut session) => {
+                        self.cloud_notice = match session.refresh() {
+                            Ok(()) => "云空间已登录并同步完成".to_owned(),
+                            Err(error) => format!("云空间已登录，刷新失败：{error}"),
+                        };
+                        self.cloud_session = Some(session);
+                        self.cloud_login_dialog.open = false;
+                        self.cloud_login_dialog.password.clear();
+                        self.cloud_login_dialog.error.clear();
+                    }
+                    Err(error) => {
+                        self.cloud_login_dialog.error = format!("云会话初始化失败：{error}");
+                    }
+                }
+            }
+            Err(error) => {
+                self.cloud_login_dialog.error = format!("登录失败：{error}");
+            }
+        }
+        cx.notify();
     }
 
     fn begin_dialog(&mut self, cx: &mut Context<Self>) {
@@ -4456,7 +4555,13 @@ impl DocView {
     /// Tab/Shift+Tab 动作入口：查找条/命令面板/重命名打开时沿用各自语义，
     /// 否则在正文里缩进/反缩进（见 `insert_tab` / `outdent`）。
     fn handle_tab_action(&mut self, outdent: bool, cx: &mut Context<Self>) {
-        if self.renaming.is_some() || self.cmd_palette.open {
+        if self.renaming.is_some() || self.cmd_palette.open || self.workspace_search.open {
+            return;
+        }
+        if self.cloud_login_dialog.open {
+            self.cloud_login_dialog.focus_password = !self.cloud_login_dialog.focus_password;
+            self.cloud_login_dialog.error.clear();
+            cx.notify();
             return;
         }
         if self.find.open {
@@ -4862,48 +4967,35 @@ impl DocView {
     // ==================== 全工作区搜索（Cmd+Shift+F，D40）====================
 
     /// 展开全工作区搜索面板；同时收起命令面板/文档内查找，避免多层浮层抢键盘。
-    fn open_workspace_search(&mut self, cx: &mut Context<Self>) {
+    fn open_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cmd_palette.open = false;
         self.find.open = false;
+        self.cloud_login_dialog.open = false;
         self.workspace_search.open = true;
         self.workspace_search.selected = 0;
-        self.recompute_workspace_hits();
+        self.workspace_search.marked = None;
+        self.recompute_workspace_hits(cx);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
     /// 收起全工作区搜索面板（保留查询与结果，便于再次展开）。
     fn close_workspace_search(&mut self, cx: &mut Context<Self>) {
         self.workspace_search.open = false;
+        self.workspace_search.marked = None;
         cx.notify();
     }
 
-    /// 按当前查询重扫工作区；结果上限 `MAX_WORKSPACE_HITS`，超出标记截断。
-    ///
-    /// 遍历与读取都走本地文件系统（工作区 MVP 只有 `FileSystemProvider`），
-    /// 非 UTF-8/读取失败的文件计入 `skipped` 后跳过，不影响其它文件。
-    fn recompute_workspace_hits(&mut self) {
+    /// 同步扫描工作区 Markdown 文件并返回命中结果（供后台线程调用）。
+    fn compute_workspace_hits_sync(
+        root: PathBuf,
+        rels: Vec<String>,
+        query: String,
+        case_sensitive: bool,
+    ) -> (Vec<WorkspaceHit>, usize, usize, bool) {
         /// 单次搜索最多保留的命中数，避免超大型工作区把 UI 卡死。
         const MAX_WORKSPACE_HITS: usize = 500;
 
-        let query = self.workspace_search.query.clone();
-        let cs = self.workspace_search.case_sensitive;
-        self.workspace_search.hits.clear();
-        self.workspace_search.file_count = 0;
-        self.workspace_search.skipped = 0;
-        self.workspace_search.truncated = false;
-        if query.is_empty() {
-            self.workspace_search.selected = 0;
-            return;
-        }
-        let Some(ws) = self.workspace.as_ref() else {
-            self.workspace_search.selected = 0;
-            return;
-        };
-        let root = ws.store().root().to_path_buf();
-        let mut rels = Vec::new();
-        collect_markdown_paths(ws, &DocPath::root(), &mut rels);
-
-        // 先在局部变量里累积，最后一次性写回，避免同时借用 `workspace` 与 `workspace_search`。
         let mut hits: Vec<WorkspaceHit> = Vec::new();
         let mut file_count = 0usize;
         let mut skipped = 0usize;
@@ -4919,7 +5011,7 @@ impl DocView {
                 skipped += 1;
                 continue;
             };
-            let file_hits = search_text_lines(&text, &query, cs);
+            let file_hits = search_text_lines(&text, &query, case_sensitive);
             if file_hits.is_empty() {
                 continue;
             }
@@ -4942,13 +5034,62 @@ impl DocView {
                 });
             }
         }
-        self.workspace_search.hits = hits;
-        self.workspace_search.file_count = file_count;
-        self.workspace_search.skipped = skipped;
-        self.workspace_search.truncated = truncated;
-        if self.workspace_search.selected >= self.workspace_search.hits.len() {
+        (hits, file_count, skipped, truncated)
+    }
+
+    /// 防抖重扫工作区：输入变化后短暂等待，再在后台线程扫描，避免阻塞 UI。
+    fn recompute_workspace_hits(&mut self, cx: &mut Context<Self>) {
+        self.workspace_search_seq = self.workspace_search_seq.wrapping_add(1);
+        let seq = self.workspace_search_seq;
+        let query = self.workspace_search.query.clone();
+        let cs = self.workspace_search.case_sensitive;
+
+        if query.is_empty() {
+            self.workspace_search.hits.clear();
+            self.workspace_search.file_count = 0;
+            self.workspace_search.skipped = 0;
+            self.workspace_search.truncated = false;
             self.workspace_search.selected = 0;
+            self._workspace_search_task = Task::ready(());
+            return;
         }
+
+        let Some(ws) = self.workspace.as_ref() else {
+            self.workspace_search.hits.clear();
+            self.workspace_search.file_count = 0;
+            self.workspace_search.skipped = 0;
+            self.workspace_search.truncated = false;
+            self.workspace_search.selected = 0;
+            self._workspace_search_task = Task::ready(());
+            return;
+        };
+
+        let root = ws.store().root().to_path_buf();
+        let mut rels = Vec::new();
+        collect_markdown_paths(ws, &DocPath::root(), &mut rels);
+
+        self._workspace_search_task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let (hits, file_count, skipped, truncated) = cx
+                .background_executor()
+                .spawn(async move { Self::compute_workspace_hits_sync(root, rels, query, cs) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.workspace_search_seq != seq {
+                    return;
+                }
+                view.workspace_search.hits = hits;
+                view.workspace_search.file_count = file_count;
+                view.workspace_search.skipped = skipped;
+                view.workspace_search.truncated = truncated;
+                if view.workspace_search.selected >= view.workspace_search.hits.len() {
+                    view.workspace_search.selected = 0;
+                }
+                cx.notify();
+            });
+        });
     }
 
     /// 打开第 `idx` 条命中：切到对应标签/文件，选中命中文本并把该行滚到视口顶部。
@@ -5082,6 +5223,215 @@ impl DocView {
             u_acc += ch.len_utf16();
         }
         Some((lo_byte, hi_byte))
+    }
+
+    /// 当前是否有浮层文本输入框激活（IME 应路由到浮层，而非正文）。
+    fn has_active_overlay_input(&self) -> bool {
+        self.cloud_login_dialog.open
+            || self.workspace_search.open
+            || self.cmd_palette.open
+            || self.find.open
+    }
+
+    /// 对当前激活的浮层输入框执行 IME 文本替换；返回是否已消费。
+    fn overlay_ime_replace(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        new_marked: Option<Range<usize>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.cloud_login_dialog.open {
+            let focus_password = self.cloud_login_dialog.focus_password;
+            let field = if focus_password {
+                &mut self.cloud_login_dialog.password
+            } else {
+                &mut self.cloud_login_dialog.username
+            };
+            let marked = &mut self.cloud_login_dialog.marked;
+            Self::replace_in_plain_input(field, marked, range_utf16, text, new_marked);
+            self.cloud_login_dialog.error.clear();
+            cx.notify();
+            return true;
+        }
+        if self.workspace_search.open {
+            let field = &mut self.workspace_search.query;
+            let marked = &mut self.workspace_search.marked;
+            Self::replace_in_plain_input(field, marked, range_utf16, text, new_marked);
+            self.workspace_search.selected = 0;
+            self.recompute_workspace_hits(cx);
+            cx.notify();
+            return true;
+        }
+        if self.cmd_palette.open {
+            let field = &mut self.cmd_palette.query;
+            let marked = &mut self.cmd_palette.marked;
+            Self::replace_in_plain_input(field, marked, range_utf16, text, new_marked);
+            self.cmd_palette.selected = 0;
+            cx.notify();
+            return true;
+        }
+        if self.find.open {
+            let focus_replace = self.find.focus_replace;
+            let field = if focus_replace {
+                &mut self.find.replace
+            } else {
+                &mut self.find.query
+            };
+            // FindState 暂无 IME marked；按无组合处理。
+            let mut marked = None;
+            Self::replace_in_plain_input(field, &mut marked, range_utf16, text, None);
+            if !focus_replace {
+                self.recompute_matches();
+            }
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// 纯文本输入框的 UTF-16 替换实现（支持 IME marked 区间）。
+    fn replace_in_plain_input(
+        field: &mut String,
+        marked: &mut Option<Range<usize>>,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        new_marked: Option<Range<usize>>,
+    ) {
+        let (start, end) = if let Some(r) = range_utf16 {
+            let s = utf16_index_to_byte(field, r.start);
+            let e = utf16_index_to_byte(field, r.end);
+            if s <= e { (s, e) } else { (e, s) }
+        } else if let Some(m) = marked.clone() {
+            (m.start.min(field.len()), m.end.min(field.len()))
+        } else {
+            let end = field.len();
+            (end, end)
+        };
+        let start = start.min(field.len());
+        let end = end.min(field.len()).max(start);
+        field.replace_range(start..end, text);
+        *marked = new_marked.map(|r| {
+            let ms = start + utf16_index_to_byte(text, r.start);
+            let me = start + utf16_index_to_byte(text, r.end);
+            ms.min(field.len())..me.min(field.len())
+        });
+    }
+
+    /// 返回当前浮层输入框的 IME marked 范围（UTF-16）。
+    fn overlay_marked_text_range(&self) -> Option<Range<usize>> {
+        if self.cloud_login_dialog.open {
+            let text = if self.cloud_login_dialog.focus_password {
+                &self.cloud_login_dialog.password
+            } else {
+                &self.cloud_login_dialog.username
+            };
+            let m = self.cloud_login_dialog.marked.clone()?;
+            return Some(byte_to_utf16_index(text, m.start)..byte_to_utf16_index(text, m.end));
+        }
+        if self.workspace_search.open {
+            let m = self.workspace_search.marked.clone()?;
+            return Some(
+                byte_to_utf16_index(&self.workspace_search.query, m.start)
+                    ..byte_to_utf16_index(&self.workspace_search.query, m.end),
+            );
+        }
+        if self.cmd_palette.open {
+            let m = self.cmd_palette.marked.clone()?;
+            return Some(
+                byte_to_utf16_index(&self.cmd_palette.query, m.start)
+                    ..byte_to_utf16_index(&self.cmd_palette.query, m.end),
+            );
+        }
+        None
+    }
+
+    /// 取消当前浮层输入框的 IME 组合。
+    fn overlay_unmark_text(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.cloud_login_dialog.open {
+            if let Some(marked) = self.cloud_login_dialog.marked.take() {
+                let field = if self.cloud_login_dialog.focus_password {
+                    &mut self.cloud_login_dialog.password
+                } else {
+                    &mut self.cloud_login_dialog.username
+                };
+                if marked.start <= marked.end && marked.end <= field.len() {
+                    field.replace_range(marked, "");
+                }
+                cx.notify();
+            }
+            return true;
+        }
+        if self.workspace_search.open {
+            if let Some(marked) = self.workspace_search.marked.take() {
+                if marked.end <= self.workspace_search.query.len() {
+                    self.workspace_search.query.replace_range(marked, "");
+                    self.recompute_workspace_hits(cx);
+                }
+                cx.notify();
+            }
+            return true;
+        }
+        if self.cmd_palette.open {
+            if let Some(marked) = self.cmd_palette.marked.take() {
+                if marked.end <= self.cmd_palette.query.len() {
+                    self.cmd_palette.query.replace_range(marked, "");
+                }
+                cx.notify();
+            }
+            return true;
+        }
+        if self.find.open {
+            return true;
+        }
+        false
+    }
+
+    /// 返回当前浮层输入框选区（UTF-16）；无选区时光标在末尾。
+    fn overlay_selected_text_range(&self) -> Option<UTF16Selection> {
+        let (text, marked) = if self.cloud_login_dialog.open {
+            let text = if self.cloud_login_dialog.focus_password {
+                &self.cloud_login_dialog.password
+            } else {
+                &self.cloud_login_dialog.username
+            };
+            (text.as_str(), &self.cloud_login_dialog.marked)
+        } else if self.workspace_search.open {
+            (
+                self.workspace_search.query.as_str(),
+                &self.workspace_search.marked,
+            )
+        } else if self.cmd_palette.open {
+            (self.cmd_palette.query.as_str(), &self.cmd_palette.marked)
+        } else if self.find.open {
+            let text = if self.find.focus_replace {
+                self.find.replace.as_str()
+            } else {
+                self.find.query.as_str()
+            };
+            return Some(UTF16Selection {
+                range: {
+                    let end = byte_to_utf16_index(text, text.len());
+                    end..end
+                },
+                reversed: false,
+            });
+        } else {
+            return None;
+        };
+        if let Some(m) = marked.clone() {
+            let s = byte_to_utf16_index(text, m.start);
+            let e = byte_to_utf16_index(text, m.end);
+            return Some(UTF16Selection {
+                range: s..e,
+                reversed: false,
+            });
+        }
+        let end = byte_to_utf16_index(text, text.len());
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
     }
 
     /// 命中独占行媒体：返回 `(key, seek 比例)`；点进度条时带比例，其余为播放/暂停。
@@ -5658,7 +6008,7 @@ impl DocView {
         {
             return commands;
         }
-        commands.push(mk("云空间：登录（用户名 密码）", "", CloudLogin));
+        commands.push(mk("云空间：登录…", "", CloudLogin));
         if self.cloud_session.is_some() {
             commands.extend([
                 mk("云空间：退出登录", "", CloudLogout),
@@ -5691,16 +6041,22 @@ impl DocView {
     }
 
     /// 打开命令面板（清空查询、选中置首）。
-    fn open_palette(&mut self, cx: &mut Context<Self>) {
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace_search.open = false;
+        self.find.open = false;
+        self.cloud_login_dialog.open = false;
         self.cmd_palette.open = true;
         self.cmd_palette.query.clear();
         self.cmd_palette.selected = 0;
+        self.cmd_palette.marked = None;
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
     /// 关闭命令面板。
     fn close_palette(&mut self, cx: &mut Context<Self>) {
         self.cmd_palette.open = false;
+        self.cmd_palette.marked = None;
         cx.notify();
     }
 
@@ -5727,7 +6083,7 @@ impl DocView {
             ExportDocx => self.export_document(ExportFormat::Docx, window, cx),
             ExportEpub => self.export_document(ExportFormat::Epub, window, cx),
             Find => self.open_find(cx),
-            WorkspaceSearch => self.open_workspace_search(cx),
+            WorkspaceSearch => self.open_workspace_search(window, cx),
             ToggleTree => {
                 self.tree_open = !self.tree_open;
                 cx.notify();
@@ -5751,51 +6107,23 @@ impl DocView {
             CloudLogin | CloudLogout | CloudRefresh | CloudPull | CloudPush | CloudBindImport
             | CloudBindAdopt | CloudBindCopy | CloudSearch | CloudHistory | CloudTrash
             | CloudRestoreRevision | CloudRestoreTrash | CloudUsage => {
-                self.run_cloud_command(action, cx)
+                self.run_cloud_command(action, window, cx)
             }
         }
     }
 
     /// 执行云空间命令；所有失败都写进状态栏的中文提示，绝不打断本地编辑。
-    fn run_cloud_command(&mut self, action: PaletteAction, cx: &mut Context<Self>) {
+    fn run_cloud_command(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use PaletteAction::*;
         let query = self.cmd_palette.query.trim().to_owned();
         match action {
             CloudLogin => {
-                // 面板查询形如「云空间：登录 alice password-123」，必须恰好两段凭据。
-                let Some((username, password)) = parse_cloud_credentials(&query) else {
-                    self.cloud_notice = "登录格式：云空间：登录 用户名 密码".to_owned();
-                    return;
-                };
-                let client = HttpClient::new(self.settings.cloud_server_url.clone());
-                match client.login(&LoginRequest {
-                    username: username.to_owned(),
-                    password: password.to_owned(),
-                }) {
-                    Ok(issued) => {
-                        let store = CloudTokenStore::new("icu.bughub.app.mazha");
-                        if let Err(error) = store.save(&issued.token) {
-                            self.cloud_notice = format!("保存云令牌失败：{error}");
-                            return;
-                        }
-                        let authed = HttpClient::new(self.settings.cloud_server_url.clone())
-                            .with_token(issued.token);
-                        let root = std::env::current_dir()
-                            .unwrap_or_default()
-                            .join(".mazha-cloud");
-                        match CloudSession::new(Box::new(authed), &root, username) {
-                            Ok(mut session) => {
-                                self.cloud_notice = match session.refresh() {
-                                    Ok(()) => "云空间已登录并同步完成".to_owned(),
-                                    Err(error) => format!("云空间已登录，刷新失败：{error}"),
-                                };
-                                self.cloud_session = Some(session);
-                            }
-                            Err(error) => self.cloud_notice = format!("云会话初始化失败：{error}"),
-                        }
-                    }
-                    Err(error) => self.cloud_notice = format!("登录云空间失败：{error}"),
-                }
+                self.open_cloud_login_dialog(window, cx);
             }
             CloudLogout => {
                 self.cloud_session = None;
@@ -5959,7 +6287,7 @@ impl DocView {
             _ => {}
         }
 
-        if self.dialog_open || self.renaming.is_some() {
+        if self.dialog_open || self.renaming.is_some() || self.cloud_login_dialog.open {
             return;
         }
         if self.cmd_palette.open {
@@ -5996,7 +6324,7 @@ impl DocView {
                 self.selecting = false;
                 cx.notify();
             }
-            MenuCommand::OpenPalette => self.open_palette(cx),
+            MenuCommand::OpenPalette => self.open_palette(window, cx),
             MenuCommand::CycleTheme => self.cycle_theme(window, cx),
             MenuCommand::Quit
             | MenuCommand::Hide
@@ -7011,6 +7339,7 @@ impl Render for DocView {
             for (rank, &idx) in filtered.iter().enumerate() {
                 let it = &cmds[idx];
                 let act = rank == self.cmd_palette.selected;
+                let action = it.action;
                 rows.push(
                     div()
                         .id(gpui::ElementId::Name(format!("pal-{idx}").into()))
@@ -7020,7 +7349,17 @@ impl Render for DocView {
                         .text_sm()
                         .flex()
                         .justify_between()
+                        .cursor_pointer()
                         .when(act, |d| d.bg(palette.selection))
+                        .hover(|d| d.bg(palette.selected_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.cmd_palette.selected = rank;
+                                view.run_palette_action(action, window, cx);
+                            }),
+                        )
                         .child(it.title.clone())
                         .child(it.hint.clone())
                         .into_any_element(),
@@ -7030,36 +7369,78 @@ impl Render for DocView {
                 div()
                     .id("palette")
                     .absolute()
-                    .top(px(60.))
-                    .left(px(0.))
-                    .right(px(0.))
-                    .flex()
-                    .justify_center()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _window, cx| {
+                            view.close_palette(cx);
+                        }),
+                    )
                     .child(
                         div()
-                            .id("palette-box")
-                            .w(px(480.))
-                            .max_h(px(320.))
+                            .absolute()
+                            .top(px(60.))
+                            .left(px(0.))
+                            .right(px(0.))
                             .flex()
-                            .flex_col()
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.subtle)
+                            .justify_center()
                             .child(
                                 div()
-                                    .id("palette-q")
-                                    .px_3()
-                                    .py_2()
-                                    .text_sm()
-                                    .border_b_1()
+                                    .id("palette-box")
+                                    .w(px(480.))
+                                    .max_h(px(420.))
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .border_1()
                                     .border_color(palette.border)
-                                    .child(if self.cmd_palette.query.is_empty() {
-                                        "输入命令…".to_string()
-                                    } else {
-                                        self.cmd_palette.query.clone()
-                                    }),
-                            )
-                            .children(rows),
+                                    .bg(palette.panel_bg)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .id("palette-q")
+                                            .px_3()
+                                            .py_2()
+                                            .text_sm()
+                                            .border_b_1()
+                                            .border_color(palette.border)
+                                            .bg(palette.panel_bg)
+                                            .child({
+                                                let q = self.cmd_palette.query.clone();
+                                                let caret =
+                                                    if self.cursor_visible { "▏" } else { " " };
+                                                if q.is_empty() {
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(caret)
+                                                        .child(
+                                                            div()
+                                                                .text_color(palette.muted)
+                                                                .child("输入命令…"),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .child(format!("{q}{caret}"))
+                                                        .into_any_element()
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("palette-list")
+                                            .flex_1()
+                                            .min_h(px(0.))
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.cmd_palette.scroll)
+                                            .bg(palette.panel_bg)
+                                            .children(rows),
+                                    ),
+                            ),
                     ),
             )
         } else {
@@ -7130,11 +7511,6 @@ impl Render for DocView {
                         .into_any_element(),
                 );
             }
-            let query_shown = if st.query.is_empty() {
-                "输入要搜索的内容…".to_string()
-            } else {
-                st.query.clone()
-            };
             let case_label = if st.case_sensitive {
                 "Aa·开"
             } else {
@@ -7159,65 +7535,271 @@ impl Render for DocView {
                 div()
                     .id("ws-search")
                     .absolute()
-                    .top(px(60.))
-                    .left(px(0.))
-                    .right(px(0.))
-                    .flex()
-                    .justify_center()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _window, cx| {
+                            view.close_workspace_search(cx);
+                        }),
+                    )
                     .child(
                         div()
-                            .id("ws-search-box")
-                            .w(px(620.))
-                            .h(px(430.))
+                            .absolute()
+                            .top(px(60.))
+                            .left(px(0.))
+                            .right(px(0.))
                             .flex()
-                            .flex_col()
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.subtle)
+                            .justify_center()
                             .child(
-                                h_flex()
-                                    .id("ws-search-head")
-                                    .items_center()
-                                    .gap_2()
-                                    .px_3()
-                                    .py_2()
-                                    .border_b_1()
+                                div()
+                                    .id("ws-search-box")
+                                    .w(px(620.))
+                                    .h(px(430.))
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .border_1()
                                     .border_color(palette.border)
+                                    .bg(palette.panel_bg)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .id("ws-search-head")
+                                            .items_center()
+                                            .gap_2()
+                                            .px_3()
+                                            .py_2()
+                                            .border_b_1()
+                                            .border_color(palette.border)
+                                            .child(
+                                                div()
+                                                    .min_w(px(220.))
+                                                    .flex_1()
+                                                    .px_2()
+                                                    .h(px(24.))
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .border_color(palette.accent)
+                                                    .bg(palette.background)
+                                                    .text_sm()
+                                                    .child({
+                                                        let q = st.query.clone();
+                                                        let caret = if self.cursor_visible { "▏" } else { " " };
+                                                        if q.is_empty() {
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .child(caret)
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(palette.muted)
+                                                                        .child("输入要搜索的内容…"),
+                                                                )
+                                                                .into_any_element()
+                                                        } else {
+                                                            div().child(format!("{q}{caret}")).into_any_element()
+                                                        }
+                                                    }),
+                                            )
+                                            .child(div().text_xs().child(case_label)),
+                                    )
                                     .child(
                                         div()
-                                            .min_w(px(220.))
+                                            .id("ws-search-results")
                                             .flex_1()
-                                            .px_2()
-                                            .h(px(24.))
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(palette.accent)
-                                            .bg(palette.background)
-                                            .text_sm()
-                                            .child(query_shown),
+                                            .min_h(px(0.))
+                                            .overflow_y_scroll()
+                                            .children(rows),
                                     )
-                                    .child(div().text_xs().child(case_label)),
-                            )
+                                    .child(
+                                        div()
+                                            .id("ws-search-foot")
+                                            .px_3()
+                                            .py_1()
+                                            .border_t_1()
+                                            .border_color(palette.border)
+                                            .text_xs()
+                                            .text_color(palette.muted)
+                                            .child(format!(
+                                                "{summary} · ↑↓ 选择 · Enter 打开 · Cmd+Alt+C 大小写 · Esc 关闭"
+                                            )),
+                                    ),
+                            ),
+                    ),
+            )
+        } else {
+            None
+        };
+        let cloud_login_overlay = if self.cloud_login_dialog.open {
+            let username = self.cloud_login_dialog.username.clone();
+            let password_mask = "•".repeat(self.cloud_login_dialog.password.chars().count());
+            let focus_password = self.cloud_login_dialog.focus_password;
+            let error = self.cloud_login_dialog.error.clone();
+            let user_border = if focus_password {
+                palette.border
+            } else {
+                palette.accent
+            };
+            let pass_border = if focus_password {
+                palette.accent
+            } else {
+                palette.border
+            };
+            Some(
+                div()
+                    .id("cloud-login-overlay")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _window, cx| {
+                            view.close_cloud_login_dialog(cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(90.))
+                            .left(px(0.))
+                            .right(px(0.))
+                            .flex()
+                            .justify_center()
                             .child(
                                 div()
-                                    .id("ws-search-results")
-                                    .flex_1()
-                                    .min_h(px(0.))
-                                    .overflow_y_scroll()
-                                    .children(rows),
-                            )
-                            .child(
-                                div()
-                                    .id("ws-search-foot")
-                                    .px_3()
-                                    .py_1()
-                                    .border_t_1()
+                                    .id("cloud-login-box")
+                                    .w(px(420.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_4()
+                                    .border_1()
                                     .border_color(palette.border)
-                                    .text_xs()
-                                    .text_color(palette.muted)
-                                    .child(format!(
-                                        "{summary} · ↑↓ 选择 · Enter 打开 · Cmd+Alt+C 大小写 · Esc 关闭"
-                                    )),
+                                    .bg(palette.panel_bg)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child("登录云空间"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.muted)
+                                            .child("输入云空间用户名和密码。Tab 切换字段，Enter 登录，Esc 取消。"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(palette.muted).child("用户名"))
+                                            .child(
+                                                div()
+                                                    .id("cloud-login-username")
+                                                    .px_2()
+                                                    .py_1()
+                                                    .border_1()
+                                                    .border_color(user_border)
+                                                    .bg(palette.background)
+                                                    .text_sm()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|view, _, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            view.cloud_login_dialog.focus_password = false;
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child({
+                                                        let focused = !focus_password;
+                                                        let caret = if self.cursor_visible { "▏" } else { " " };
+                                                        if username.is_empty() {
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .when(focused, |d| d.child(caret))
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(palette.muted)
+                                                                        .child("请输入用户名"),
+                                                                )
+                                                                .into_any_element()
+                                                        } else if focused {
+                                                            div().child(format!("{username}{caret}")).into_any_element()
+                                                        } else {
+                                                            div().child(username.clone()).into_any_element()
+                                                        }
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(palette.muted).child("密码"))
+                                            .child(
+                                                div()
+                                                    .id("cloud-login-password")
+                                                    .px_2()
+                                                    .py_1()
+                                                    .border_1()
+                                                    .border_color(pass_border)
+                                                    .bg(palette.background)
+                                                    .text_sm()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|view, _, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            view.cloud_login_dialog.focus_password = true;
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child({
+                                                        let focused = focus_password;
+                                                        let caret = if self.cursor_visible { "▏" } else { " " };
+                                                        if password_mask.is_empty() {
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .when(focused, |d| d.child(caret))
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(palette.muted)
+                                                                        .child("请输入密码"),
+                                                                )
+                                                                .into_any_element()
+                                                        } else if focused {
+                                                            div()
+                                                                .child(format!("{password_mask}{caret}"))
+                                                                .into_any_element()
+                                                        } else {
+                                                            div().child(password_mask.clone()).into_any_element()
+                                                        }
+                                                    }),
+                                            ),
+                                    )
+                                    .when(!error.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(gpui::hsla(0.0, 0.7, 0.5, 1.0))
+                                                .child(error),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.muted)
+                                            .child("登录成功后令牌仅保存到系统钥匙串，不写入 settings.json。"),
+                                    ),
                             ),
                     ),
             )
@@ -8153,8 +8735,6 @@ impl Render for DocView {
                             )
                             // 查找/替换条（`Cmd+F` 展开时才渲染）
                             .children(find_bar)
-                            .children(palette_overlay)
-                            .children(workspace_search_overlay)
                             // 正文滚动区：滚动**只包正文**——标签栏不随之卷走。
                             // 自己 `track_scroll` 绑定 `self.scroll`：可见区/滚动量回填到该句柄，
                             // 供命中测试与光标滚动跟随使用；DocElement 上报绝对像素高度，
@@ -8183,7 +8763,12 @@ impl Render for DocView {
                                                 .viewport_from_layout(),
                                         ),
                                     ),
-                            ),
+                            )
+                            // 浮层放在 editor 之后：GPUI 无 z-index，后绘制者在上层，
+                            // 才能保证不透明遮罩覆盖正文并拦截点击/滚轮。
+                            .children(palette_overlay)
+                            .children(workspace_search_overlay)
+                            .children(cloud_login_overlay),
                     )
                     .when(self.outline_open, |d| {
                         d.child(outline_resize).child(outline_panel)
@@ -8210,6 +8795,36 @@ impl EntityInputHandler for DocView {
         _: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.has_active_overlay_input() {
+            let field = if self.cloud_login_dialog.open {
+                if self.cloud_login_dialog.focus_password {
+                    self.cloud_login_dialog.password.as_str()
+                } else {
+                    self.cloud_login_dialog.username.as_str()
+                }
+            } else if self.workspace_search.open {
+                self.workspace_search.query.as_str()
+            } else if self.cmd_palette.open {
+                self.cmd_palette.query.as_str()
+            } else if self.find.open {
+                if self.find.focus_replace {
+                    self.find.replace.as_str()
+                } else {
+                    self.find.query.as_str()
+                }
+            } else {
+                ""
+            };
+            let start = utf16_index_to_byte(field, range.start).min(field.len());
+            let end = utf16_index_to_byte(field, range.end).min(field.len());
+            let (s, e) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            *adjusted_range = Some(byte_to_utf16_index(field, s)..byte_to_utf16_index(field, e));
+            return Some(field[s..e].to_string());
+        }
         let (start, end) = self.source_range_from_utf16(range)?;
         let text = self.doc.try_slice(start..end).ok()?.into_owned();
         let (u_lo, u_hi) = self.utf16_range(start, end);
@@ -8224,6 +8839,9 @@ impl EntityInputHandler for DocView {
         _: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if let Some(sel) = self.overlay_selected_text_range() {
+            return Some(sel);
+        }
         let c = self.primary_cursor();
         let (start, end, reversed) = match c.anchor {
             Some(anchor) if anchor != c.caret => {
@@ -8248,6 +8866,9 @@ impl EntityInputHandler for DocView {
     /// 内部 `marked` 存的是源字节区间，返回给 AppKit 前必须换算成 UTF-16，
     /// 否则 `setMarkedText:` 的替换区间会与文档错位，组合文本会不断被追加/错删。
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if self.has_active_overlay_input() {
+            return self.overlay_marked_text_range();
+        }
         let marked = self.primary_cursor().marked.clone()?;
         let (lo, hi) = self.utf16_range(marked.start, marked.end);
         Some(lo..hi)
@@ -8255,6 +8876,9 @@ impl EntityInputHandler for DocView {
 
     /// IME 取消组合：删除 marked 区间文本，光标回到组合起点。
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_unmark_text(cx) {
+            return;
+        }
         let c = self.primary_cursor_mut();
         if let Some(marked) = c.marked.take() {
             let at = marked.start;
@@ -8270,11 +8894,13 @@ impl EntityInputHandler for DocView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self.ime_target(range.clone());
+        if self.overlay_ime_replace(range.clone(), text, None, cx) {
+            return;
+        }
+        let target = self.ime_target(range);
         self.replace_selection_with_inner(target, text, cx);
     }
 
-    /// 替换并进入组合状态：写入 `new_text`，把该区间标记为 marked，并设定组合内选区。
     /// 替换并进入组合状态：写入 `new_text`，把该区间标记为 marked，并设定组合内选区。
     ///
     /// `range`/`new_selected_range` 都是 UTF-16（后者相对 `new_text` 起点）。
@@ -8286,6 +8912,13 @@ impl EntityInputHandler for DocView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_active_overlay_input() {
+            let marked = Some(0..new_text.encode_utf16().count());
+            self.overlay_ime_replace(range, new_text, marked, cx);
+            // 浮层输入框暂无组合内选区高亮；忽略 new_selected_range。
+            let _ = new_selected_range;
+            return;
+        }
         let target = self.ime_target(range.clone());
         let start = target.start;
         self.replace_selection_with_inner(target, new_text, cx);
@@ -8409,6 +9042,15 @@ fn utf16_index_to_byte(text: &str, index: usize) -> usize {
     text.len()
 }
 
+/// UTF-8 字节偏移（钳到字符边界）→ UTF-16 码元下标。
+fn byte_to_utf16_index(text: &str, byte: usize) -> usize {
+    let mut b = byte.min(text.len());
+    while b > 0 && !text.is_char_boundary(b) {
+        b -= 1;
+    }
+    text[..b].encode_utf16().count()
+}
+
 /// 键盘事件 → 光标移动 / 编辑命令 / 撤销重做 / 全选。
 ///
 /// 字符输入主要经 IME（`EntityInputHandler::replace_text_in_range`）送达；
@@ -8447,11 +9089,18 @@ fn handle_key(
         return;
     }
 
-    // 全工作区搜索（Cmd+Shift+F）：在其它浮层之前拦截，保证任何状态下都能打开。
-    // 已展开时重复按下不清空查询（只聚焦面板），避免误覆盖输入。
+    // 云空间登录弹窗：模态拦截，避免按键穿透到编辑器。
+    if view.cloud_login_dialog.open {
+        handle_cloud_login_key(view, event, cx);
+        return;
+    }
+
+    // 全工作区搜索（Cmd+Shift+F）：在其它浮层之前拦截，保证任何状态下都能打开/关闭。
     if m.platform && shift && event.keystroke.key.as_str() == "f" {
-        if !view.workspace_search.open {
-            view.open_workspace_search(cx);
+        if view.workspace_search.open {
+            view.close_workspace_search(cx);
+        } else {
+            view.open_workspace_search(window, cx);
         }
         cx.stop_propagation();
         return;
@@ -8535,7 +9184,7 @@ fn handle_key(
                 view.open_find(cx);
             }
             "p" if m.platform => {
-                view.open_palette(cx);
+                view.open_palette(window, cx);
             }
             "o" if m.platform && shift => {
                 view.outline_open = !view.outline_open;
@@ -8659,6 +9308,82 @@ fn handle_key(
     cx.notify();
 }
 
+/// 将 GPUI 按键名转成可打印字符（用于无 IME 的简单输入框）。
+fn printable_char_from_key(key: &str, _shift: bool) -> Option<char> {
+    if key == "space" {
+        return Some(' ');
+    }
+    let mut chars = key.chars();
+    let ch = chars.next()?;
+    if chars.next().is_none() && !ch.is_control() {
+        return Some(ch);
+    }
+    None
+}
+
+/// 云空间登录弹窗按键处理：模态输入，避免穿透到编辑器。
+fn handle_cloud_login_key(view: &mut DocView, event: &KeyDownEvent, cx: &mut Context<DocView>) {
+    let m = &event.keystroke.modifiers;
+    let key = event.keystroke.key.as_str();
+    cx.stop_propagation();
+    if key == "escape" {
+        view.close_cloud_login_dialog(cx);
+        return;
+    }
+    if key == "tab" {
+        view.cloud_login_dialog.focus_password = !view.cloud_login_dialog.focus_password;
+        view.cloud_login_dialog.error.clear();
+        cx.notify();
+        return;
+    }
+    if key == "enter" || key == "return" {
+        view.submit_cloud_login_dialog(cx);
+        return;
+    }
+    if key == "backspace" {
+        let field = if view.cloud_login_dialog.focus_password {
+            &mut view.cloud_login_dialog.password
+        } else {
+            &mut view.cloud_login_dialog.username
+        };
+        field.pop();
+        view.cloud_login_dialog.error.clear();
+        cx.notify();
+        return;
+    }
+    // 支持 Cmd/Ctrl+V 粘贴到当前字段。
+    if m.platform && key == "v" {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            let clean: String = text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
+            let field = if view.cloud_login_dialog.focus_password {
+                &mut view.cloud_login_dialog.password
+            } else {
+                &mut view.cloud_login_dialog.username
+            };
+            field.push_str(&clean);
+            view.cloud_login_dialog.error.clear();
+            cx.notify();
+        }
+        return;
+    }
+    // 忽略其它 Cmd 组合，避免触发编辑器命令。
+    if m.platform || m.control {
+        return;
+    }
+    if let Some(ch) = printable_char_from_key(key, m.shift) {
+        let field = if view.cloud_login_dialog.focus_password {
+            &mut view.cloud_login_dialog.password
+        } else {
+            &mut view.cloud_login_dialog.username
+        };
+        field.push(ch);
+        view.cloud_login_dialog.error.clear();
+        cx.notify();
+    }
+}
+
 /// 命令面板展开时的按键处理（`handle_key` 在 `cmd_palette.open` 时全部转到这里）。
 ///
 /// 语义：可打印字符追加到查询、`Backspace` 删除、`↑`/`↓` 移动选择、`Enter` 执行、
@@ -8671,6 +9396,7 @@ fn handle_palette_key(
 ) {
     let m = &event.keystroke.modifiers;
     let key = event.keystroke.key.as_str();
+    cx.stop_propagation();
     // Cmd+P 再按：关闭
     if m.platform && key == "p" {
         view.close_palette(cx);
@@ -8687,11 +9413,17 @@ fn handle_palette_key(
             if !filtered.is_empty() {
                 view.cmd_palette.selected =
                     (view.cmd_palette.selected + filtered.len() - 1) % filtered.len();
+                view.cmd_palette
+                    .scroll
+                    .scroll_to_item(view.cmd_palette.selected);
             }
         }
         "down" => {
             if !filtered.is_empty() {
                 view.cmd_palette.selected = (view.cmd_palette.selected + 1) % filtered.len();
+                view.cmd_palette
+                    .scroll
+                    .scroll_to_item(view.cmd_palette.selected);
             }
         }
         "enter" | "return" => {
@@ -8704,12 +9436,14 @@ fn handle_palette_key(
         "backspace" => {
             view.cmd_palette.query.pop();
             view.cmd_palette.selected = 0;
+            view.cmd_palette.scroll.scroll_to_item(0);
         }
         _ => {
             // 可打印 ASCII 直键兜底（命令面板无 IME）
             if key.chars().count() == 1 && !key.chars().next().unwrap().is_control() {
                 view.cmd_palette.query.push(key.chars().next().unwrap());
                 view.cmd_palette.selected = 0;
+                view.cmd_palette.scroll.scroll_to_item(0);
             }
         }
     }
@@ -8728,6 +9462,7 @@ fn handle_workspace_search_key(
 ) {
     let m = &event.keystroke.modifiers;
     let key = event.keystroke.key.as_str();
+    cx.stop_propagation();
 
     if m.control || m.platform {
         match key {
@@ -8735,7 +9470,7 @@ fn handle_workspace_search_key(
             "f" if m.platform && m.shift => view.close_workspace_search(cx),
             "c" if m.platform && m.alt => {
                 view.workspace_search.case_sensitive = !view.workspace_search.case_sensitive;
-                view.recompute_workspace_hits();
+                view.recompute_workspace_hits(cx);
                 cx.notify();
             }
             _ => {}
@@ -8764,18 +9499,18 @@ fn handle_workspace_search_key(
         }
         "backspace" => {
             view.workspace_search.query.pop();
-            view.recompute_workspace_hits();
+            view.recompute_workspace_hits(cx);
             cx.notify();
         }
         "delete" => {
             view.workspace_search.query.clear();
-            view.recompute_workspace_hits();
+            view.recompute_workspace_hits(cx);
             cx.notify();
         }
         k if k.chars().count() == 1 && !k.chars().next().unwrap().is_control() => {
             // 可打印 ASCII 直键兜底（与命令面板/查找条一致，不走 IME）。
             view.workspace_search.query.push(k.chars().next().unwrap());
-            view.recompute_workspace_hits();
+            view.recompute_workspace_hits(cx);
             cx.notify();
         }
         _ => {}
@@ -11972,13 +12707,21 @@ impl Element for DocElement {
                 );
             }
 
-            // 光标竖线：仅在焦点在编辑区且处于闪烁可见相位时绘制。
-            let (cursor_visible, focused) = {
+            // 光标竖线：仅在焦点在编辑区且处于闪烁可见相位时绘制；浮层输入框激活时隐藏正文光标。
+            let (cursor_visible, focused, overlay_active) = {
                 let view = self.view.read(cx);
-                (view.cursor_visible, view.focus.is_focused(window))
+                (
+                    view.cursor_visible,
+                    view.focus.is_focused(window),
+                    view.cmd_palette.open
+                        || view.workspace_search.open
+                        || view.cloud_login_dialog.open
+                        || view.find.open,
+                )
             };
             if cursor_visible
                 && focused
+                && !overlay_active
                 && let Some(col) = block.caret_col
                 && let Some(p) = block.position_of_col(col)
             {
