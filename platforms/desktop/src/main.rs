@@ -3977,6 +3977,8 @@ impl DocView {
                         // 登录成功后才启动轮询与摘要刷新；Local-only/未登录不会走到这里。
                         self.start_cloud_auto_refresh(cx);
                         self.refresh_cloud_summary(cx);
+                        // 立即检查当前打开的云文档是否有远端更新，避免等待首个 60s 周期。
+                        let _ = self.check_cloud_remote_change(cx);
                     }
                     Err(error) => {
                         self.cloud_login_dialog.error = format!("云会话初始化失败：{error}");
@@ -4796,7 +4798,9 @@ impl DocView {
                     cx.notify();
                 }
             }
-            Err(_) => {}
+            Err(error) => {
+                eprintln!("云端更新检查失败：{error}");
+            }
         }
         true
     }
@@ -7817,10 +7821,18 @@ impl DocView {
             _ => None,
         };
         if let Some(result) = pushed {
-            self.cloud_notice = match result {
-                Ok(()) => "已自动保存并同步到云空间".to_owned(),
-                Err(error) => format!("已自动保存，本地待同步云端：{error}"),
-            };
+            match result {
+                Ok(None) => {
+                    self.cloud_notice = "已自动保存并同步到云空间".to_owned();
+                }
+                Ok(Some(merged)) => {
+                    self.reload_watch_tab(WatchTarget::Active, &path, &merged);
+                    self.cloud_notice = "已自动保存并合并云端更新后同步".to_owned();
+                }
+                Err(error) => {
+                    self.cloud_notice = format!("已自动保存，本地待同步云端：{error}");
+                }
+            }
         } else {
             self.cloud_notice = "已自动保存".to_owned();
         }
@@ -7872,13 +7884,18 @@ impl DocView {
                     errors.push(format!("{}：保存失败：{e}", path.display()));
                     continue;
                 }
-                tab.saved_text = Some(text);
+                tab.saved_text = Some(text.clone());
                 let Some(session) = self.cloud_session.as_mut() else {
                     errors.push(format!("{}：云会话已丢失", path.display()));
                     continue;
                 };
                 match session.push(&uuid, &path) {
-                    Ok(()) => pushed += 1,
+                    Ok(None) => pushed += 1,
+                    Ok(Some(merged)) => {
+                        tab.doc = Document::new(&merged);
+                        tab.saved_text = Some(merged);
+                        pushed += 1;
+                    }
                     Err(error) => {
                         errors.push(format!("{}：推送失败：{error}", path.display()));
                     }
@@ -7948,10 +7965,20 @@ impl DocView {
                     _ => None,
                 };
                 if let Some(result) = pushed {
-                    self.cloud_notice = match result {
-                        Ok(()) => "本地已保存并推送云端".to_owned(),
-                        Err(error) => format!("本地已保存，云推送待重试：{error}"),
-                    };
+                    match result {
+                        Ok(None) => {
+                            self.cloud_notice = "本地已保存并推送云端".to_owned();
+                        }
+                        Ok(Some(merged)) => {
+                            self.reload_watch_tab(WatchTarget::Active, &path, &merged);
+                            self.cloud_notice =
+                                "本地已保存，已自动合并云端更新并推送".to_owned();
+                        }
+                        Err(error) => {
+                            self.cloud_notice =
+                                format!("本地已保存，云推送待重试：{error}");
+                        }
+                    }
                 } else if self.cloud_session.is_some() {
                     self.cloud_notice = "本地已保存（当前文件未绑定云空间）".to_owned();
                 }

@@ -222,6 +222,40 @@ impl LocalCache {
         })
     }
 
+    /// 将旧基线上的本地差量帧重放到当前缓存基线上，生成可用于重试推送的暂存结果。
+    ///
+    /// 用于 409 冲突恢复：先把远端最新正文 `apply_pull` 进缓存，再把本地未确认帧
+    /// 应用到最新基线，得到 CRDT 合并后的文本与新差量帧。该方法**不修改缓存**。
+    ///
+    /// # Errors
+    /// 文档未缓存、缓存不一致或帧非法时返回错误。
+    pub fn rebase_local_frame(
+        &self,
+        doc_uuid: &DocUuid,
+        local_frame: &[u8],
+    ) -> Result<StagedEdit, CloudLocalError> {
+        let cached = self
+            .get(doc_uuid)
+            .cloned()
+            .ok_or_else(|| CloudLocalError::NotFound("缓存文档不存在".into()))?;
+        if local_frame.is_empty() {
+            return Ok(StagedEdit {
+                frame: Vec::new(),
+                base_state_vector: cached.state_vector.clone(),
+                text: cached.text.clone(),
+            });
+        }
+        let mut doc = rebuild_doc(&cached)?;
+        doc.apply_update(local_frame)?;
+        let text = doc.text();
+        let frame = doc.encode_diff(&cached.state_vector)?;
+        Ok(StagedEdit {
+            frame,
+            base_state_vector: cached.state_vector.clone(),
+            text,
+        })
+    }
+
     /// 在临时副本上合并服务端帧，返回"候选缓存条目 + 是否变化"。
     ///
     /// 只有调用方拿到 OK 并把条目写回 `self.file.docs` 后，内存才发生变化；

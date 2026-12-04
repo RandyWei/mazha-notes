@@ -802,7 +802,7 @@ impl CloudSession {
                     .stage_local_edit(&uuid, &local_text)
                     .map_err(|error| format!("暂存本地编辑失败：{error}"))?;
                 if !staged.frame.is_empty() {
-                    self.send_staged(&uuid, &staged)?;
+                    self.send_staged(&uuid, &staged, local_path)?;
                 }
             }
             BindingDecision::AdoptCloud => {
@@ -882,12 +882,28 @@ impl CloudSession {
     /// 把本地文件的最新正文作为差量帧推送到云端。
     ///
     /// 帧先落 outbox 再发请求：网络失败、400/409/413/429 时条目仍留在队列里，
-    /// 进程重启后可重试，绝不静默丢掉本地编辑。
+    /// 进程重启后可重试，绝不静默丢掉本地编辑。若遇到 409 版本冲突，会尝试拉取
+    /// 远端最新基线并将本地差量重放合并，成功时返回 `Ok(Some(merged_text))`。
     ///
     /// # Errors
     /// 参数非法、读取文件、暂存编辑、入队、推送或保存状态失败时返回中文错误。
-    pub fn push(&mut self, doc_uuid: &str, local_path: &Path) -> Result<(), String> {
+    pub fn push(&mut self, doc_uuid: &str, local_path: &Path) -> Result<Option<String>, String> {
         let uuid = parse_doc_uuid(doc_uuid)?;
+        // 若本地缓存缺失（如 .mazha-cloud 被清理），先拉取远端正文建立基线。
+        if self.local.cache().get(&uuid).is_none() {
+            let body = self
+                .client
+                .get_content(&uuid, None)
+                .map_err(|error| api_error("拉取云端基线失败", &error))?;
+            self.local
+                .cache_mut()
+                .apply_pull(&body)
+                .map_err(|error| format!("建立云端基线失败：{error}"))?;
+            self.local
+                .cache()
+                .save()
+                .map_err(|error| format!("保存云缓存基线失败：{error}"))?;
+        }
         let text =
             fs::read_to_string(local_path).map_err(|error| format!("读取本地文件失败：{error}"))?;
         let staged = self
@@ -897,9 +913,9 @@ impl CloudSession {
             .map_err(|error| format!("暂存本地编辑失败：{error}"))?;
         if staged.frame.is_empty() {
             // 没有实际改动就不发请求：服务端把空批次视为无效写（400）。
-            return Ok(());
+            return Ok(None);
         }
-        self.send_staged(&uuid, &staged)
+        self.send_staged(&uuid, &staged, local_path)
     }
 
     /// 检查指定云文档的远端是否已经产生新版本。
@@ -1088,38 +1104,136 @@ impl CloudSession {
     }
 
     /// 把暂存差量先入 outbox，再携带同一份帧与基线推送；成功后确认并更新基线。
+    ///
+    /// 若服务端返回 409 版本冲突，尝试拉取最新正文、将本地帧重放到新基线并重试一次。
+    /// 合并成功时会把合并后的正文写回 `local_path`，并返回 `Ok(Some(merged_text))`，
+    /// 调用方应刷新内存中的文档内容。
     fn send_staged(
         &mut self,
         uuid: &DocUuid,
         staged: &mazha_cloud_local::StagedEdit,
-    ) -> Result<(), String> {
+        local_path: &Path,
+    ) -> Result<Option<String>, String> {
         let frames = vec![staged.frame.clone()];
         let entry_id = self
             .local
             .outbox_mut()
             .enqueue(uuid, frames.clone(), staged.base_state_vector.clone())
             .map_err(|error| format!("写入待推送队列失败：{error}"))?;
-        // 先原子落盘 outbox，再发网络：发送失败或进程崩溃后仍有条目可重放。
         let update = ContentUpdate {
             update_frames: frames,
             base_state_vector: Some(staged.base_state_vector.clone()),
             summary: None,
         };
         let key = self.idempotency_key();
-        let response = match self.client.post_content(uuid, &update, &key) {
-            Ok(response) => response,
-            Err(error) => return Err(push_error(&error)),
-        };
-        // 先更新内存缓存再确认队列：确认会原子删除条目，若缓存更新失败宁可
-        // 保留队列让下一次重试重放，也不能把未确认的编辑悄悄丢掉。
+        match self.client.post_content(uuid, &update, &key) {
+            Ok(response) => {
+                self.finalize_push(uuid, &entry_id, &response)?;
+                Ok(None)
+            }
+            Err(error) if error.status_code() == 409 => {
+                self.retry_push_after_conflict(uuid, &entry_id, &staged.frame, local_path)
+                    .map_err(|merge_error| {
+                        format!("{merge_error}；原始冲突：{}", push_error(&error))
+                    })
+            }
+            Err(error) => Err(push_error(&error)),
+        }
+    }
+
+    /// 409 冲突恢复：拉取最新基线，将本地帧重放合并，写回本地并重试推送一次。
+    fn retry_push_after_conflict(
+        &mut self,
+        uuid: &DocUuid,
+        old_entry_id: &str,
+        local_frame: &[u8],
+        local_path: &Path,
+    ) -> Result<Option<String>, String> {
+        let body = self
+            .client
+            .get_content(uuid, None)
+            .map_err(|error| api_error("拉取云端最新正文失败", &error))?;
         self.local
             .cache_mut()
-            .record_push(&response)
+            .apply_pull(&body)
+            .map_err(|error| format!("解析云端正文失败：{error}"))?;
+        self.local
+            .cache()
+            .save()
+            .map_err(|error| format!("保存云缓存基线失败：{error}"))?;
+
+        let rebased = self
+            .local
+            .cache()
+            .rebase_local_frame(uuid, local_frame)
+            .map_err(|error| format!("合并本地编辑失败：{error}"))?;
+
+        if rebased.frame.is_empty() {
+            // 本地变更已被远端包含：丢弃旧 outbox，落盘远端正文。
+            let _ = self.local.outbox_mut().ack(old_entry_id);
+            write_atomic(local_path, rebased.text.as_bytes())
+                .map_err(|error| format!("写回合并正文失败：{error}"))?;
+            self.local
+                .save_all()
+                .map_err(|error| format!("保存云本地状态失败：{error}"))?;
+            return Ok(Some(rebased.text));
+        }
+
+        write_atomic(local_path, rebased.text.as_bytes())
+            .map_err(|error| format!("写回合并正文失败：{error}"))?;
+        // 旧条目已过时，移除后重新入队新基线的帧。
+        let _ = self.local.outbox_mut().ack(old_entry_id);
+        let frames = vec![rebased.frame.clone()];
+        let entry_id = self
+            .local
+            .outbox_mut()
+            .enqueue(uuid, frames.clone(), rebased.base_state_vector.clone())
+            .map_err(|error| format!("写入待推送队列失败：{error}"))?;
+        let update = ContentUpdate {
+            update_frames: frames,
+            base_state_vector: Some(rebased.base_state_vector.clone()),
+            summary: None,
+        };
+        let key = self.idempotency_key();
+        let response = self
+            .client
+            .post_content(uuid, &update, &key)
+            .map_err(|error| push_error(&error))?;
+        self.finalize_push(uuid, &entry_id, &response)?;
+        Ok(Some(rebased.text))
+    }
+
+    /// 推送成功后的共同收尾：更新缓存基线、落盘、确认 outbox。
+    fn finalize_push(
+        &mut self,
+        uuid: &DocUuid,
+        entry_id: &str,
+        response: &mazha_cloud_api::DocBody,
+    ) -> Result<(), String> {
+        self.local
+            .cache_mut()
+            .record_push(response)
             .map_err(|error| format!("记录云端正文基线失败：{error}"))?;
         self.local
+            .cache()
+            .save()
+            .map_err(|error| format!("保存云缓存基线失败：{error}"))?;
+        self.local
             .outbox_mut()
-            .ack(&entry_id)
+            .ack(entry_id)
             .map_err(|error| format!("确认待推送条目失败：{error}"))?;
+        // 同一文档的旧 outbox 条目已被当前完整正文差量取代，清理避免堆积。
+        let stale: Vec<String> = self
+            .local
+            .outbox()
+            .entries()
+            .iter()
+            .filter(|entry| entry.doc_uuid == *uuid)
+            .map(|entry| entry.id.clone())
+            .collect();
+        for id in stale {
+            let _ = self.local.outbox_mut().ack(&id);
+        }
         self.local
             .save_all()
             .map_err(|error| format!("保存云本地状态失败：{error}"))?;
