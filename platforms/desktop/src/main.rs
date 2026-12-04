@@ -4499,11 +4499,12 @@ impl DocView {
                     .unwrap_or(report.documents);
                 let trash_entries = u64::try_from(self.cloud_trash_rows.len())
                     .unwrap_or(report.trash_entries);
+                let shares = session.visible_share_count().unwrap_or(report.shares);
                 self.cloud_usage = CloudSession::format_usage_report(
                     spaces,
                     documents,
                     report.assets_bytes,
-                    report.shares,
+                    shares,
                     report.revisions,
                     trash_entries,
                 );
@@ -7371,11 +7372,12 @@ impl DocView {
                             .unwrap_or(report.documents);
                         let trash_entries = u64::try_from(self.cloud_trash_rows.len())
                             .unwrap_or(report.trash_entries);
+                        let shares = session.visible_share_count().unwrap_or(report.shares);
                         let text = CloudSession::format_usage_report(
                             spaces,
                             documents,
                             report.assets_bytes,
-                            report.shares,
+                            shares,
                             report.revisions,
                             trash_entries,
                         );
@@ -7780,6 +7782,9 @@ impl DocView {
         let Some(path) = self.path.clone() else {
             return;
         };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         if let Err(e) = std::fs::write(&path, self.doc.text().as_bytes()) {
             self.cloud_notice = format!("自动保存失败：{e}");
             cx.notify();
@@ -7843,6 +7848,9 @@ impl DocView {
                     continue;
                 };
                 let text = tab.doc.text().to_string();
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
                 if let Err(e) = std::fs::write(&path, text.as_bytes()) {
                     errors.push(format!("{}：保存失败：{e}", path.display()));
                     continue;
@@ -7901,8 +7909,13 @@ impl DocView {
             return;
         }
         if let Some(path) = self.path.clone() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             if let Err(e) = std::fs::write(&path, self.doc.text().as_bytes()) {
+                self.cloud_notice = format!("保存失败：{e}");
                 eprintln!("保存失败：{}", e);
+                cx.notify();
             } else {
                 self.saved_text = Some(self.doc.text().to_string());
                 // 手动保存成功后取消待执行的自动保存，避免重复写盘/推送。

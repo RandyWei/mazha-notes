@@ -945,6 +945,7 @@ impl CloudSession {
     ///
     /// # Errors
     /// 用量请求失败时返回中文错误。
+    #[allow(dead_code)]
     pub fn usage_text(&self) -> Result<String, String> {
         let report = self.usage_report()?;
         Ok(Self::format_usage_report(
@@ -965,6 +966,32 @@ impl CloudSession {
         self.client
             .usage()
             .map_err(|error| api_error("拉取用量信息失败", &error))
+    }
+
+    /// 统计当前可见文档上的活跃分享链接数量。
+    ///
+    /// 仅用于桌面用量面板展示；任一文档的分享列表拉取失败时返回错误，
+    /// 调用方可回退到服务端聚合值。
+    ///
+    /// # Errors
+    /// 文档 ID 非法或分享列表请求失败时返回中文错误。
+    pub fn visible_share_count(&self) -> Result<u64, String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64);
+        let mut total = 0u64;
+        for doc in &self.state.documents {
+            let uuid = parse_doc_uuid(&doc.doc_uuid)?;
+            let shares = self
+                .client
+                .list_shares(&uuid)
+                .map_err(|error| api_error("读取分享列表失败", &error))?;
+            total = total.saturating_add(
+                u64::try_from(shares.iter().filter(|share| share.is_active_at(now)).count())
+                    .unwrap_or(u64::MAX),
+            );
+        }
+        Ok(total)
     }
 
     /// 将用量计数格式化为面板展示文本。
