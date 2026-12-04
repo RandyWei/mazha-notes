@@ -15,8 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mazha_cloud_api::{
-    CloudApiError, CloudClient, ContentUpdate, DocUuid, IdempotencyKey, SearchScope, SpaceRole,
-    validate_search_query,
+    CloudApiError, CloudClient, ContentUpdate, CreateDocumentRequest, CreateFolderRequest,
+    CreateShareRequest, CreateSpaceRequest, DocUuid, FolderId, IdempotencyKey, SpaceId, SpaceRole,
+    UpdateDocumentRequest, UpdateFolderRequest, UpdateSpaceRequest, Visibility,
 };
 use mazha_cloud_local::{BindingDecision, CloudLocal, binding_plan, write_atomic};
 
@@ -54,6 +55,21 @@ pub struct CloudSpaceRow {
     pub role: String,
 }
 
+/// 云文件夹的一行，供桌面侧栏构建多级树。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudFolderRow {
+    /// 文件夹稳定 ID。
+    pub folder_id: String,
+    /// 所属知识库 ID。
+    pub space_id: String,
+    /// 父文件夹 ID；`None` 表示知识库根。
+    pub parent_id: Option<String>,
+    /// 展示名称。
+    pub name: String,
+    /// 同级排序值；服务端越小越靠前。
+    pub sort_order: i32,
+}
+
 /// 云文档列表的一行，供桌面侧栏与搜索结果展示。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloudDocRow {
@@ -61,10 +77,63 @@ pub struct CloudDocRow {
     pub doc_uuid: String,
     /// 所属知识库 ID。
     pub space_id: String,
+    /// 所在文件夹 ID；`None` 表示知识库根。
+    pub folder_id: Option<String>,
     /// 云端标题（不取本地文件名，避免两者混淆）。
     pub title: String,
+    /// 同级排序值。
+    pub sort_order: i32,
     /// 已绑定本地文件的绝对路径；未绑定时为 `None`。
     pub local_path: Option<String>,
+}
+
+/// 云历史快照的一行投影，供桌面历史面板展示。
+///
+/// 只包含服务端返回的摘要元数据；快照正文不随列表下发，因此这里**不持有**
+/// 任何 `MZR1` 载荷或分享 token。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudRevisionRow {
+    /// 历史快照 ID，供回滚定位。
+    pub revision_id: String,
+    /// 写入该快照的作者账号。
+    pub author: String,
+    /// 快照创建时间（Unix 秒）。
+    pub created_at: i64,
+    /// 服务端写入的摘要说明，可为空串。
+    pub summary: String,
+    /// 快照载荷字节数（含协议前缀）。
+    pub size_bytes: u64,
+}
+
+/// 回收站条目的一行投影，供桌面云空间面板展示与恢复。
+///
+/// 与 [`CloudRevisionRow`] 一样只含摘要视图，不含实体快照字节。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudTrashRow {
+    /// 回收站条目 ID，供恢复定位。
+    pub trash_id: String,
+    /// 被删除实体的 ID 字符串。
+    pub entity_id: String,
+    /// 被删除实体类型的小写名（`document` / `folder` / `space`）。
+    pub entity_type: String,
+    /// 删除时保存的标题快照。
+    pub title: String,
+    /// 删除时间（Unix 秒）。
+    pub deleted_at: i64,
+    /// 计划彻底清理时间（Unix 秒）。
+    pub purge_after: i64,
+}
+
+/// 创建分享后的**一次性**展示信息。
+///
+/// `token` 只在创建响应里出现一次，调用方只能立即展示给用户；本结构不派生
+/// `Serialize`，也不写入日志、设置或云状态文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudShareInfo {
+    /// 文档标题，供弹窗标题使用。
+    pub title: String,
+    /// 明文分享 token；关闭弹窗即丢弃。
+    pub token: String,
 }
 
 /// 云侧栏的只读状态快照。
@@ -79,7 +148,9 @@ pub struct CloudUiState {
     pub status: String,
     /// 知识库列表（按 `space_id` 排序）。
     pub spaces: Vec<CloudSpaceRow>,
-    /// 文档列表（按 `space_id`、`doc_uuid` 排序）。
+    /// 文件夹列表（按 `space_id`、`sort_order`、`folder_id` 排序）。
+    pub folders: Vec<CloudFolderRow>,
+    /// 文档列表（按 `space_id`、`sort_order`、`doc_uuid` 排序）。
     pub documents: Vec<CloudDocRow>,
     /// outbox 中未确认的编辑数量。
     pub outbox_count: usize,
@@ -104,16 +175,18 @@ pub struct CloudSession {
 }
 
 impl CloudSession {
-    /// 在 Cloud 模式打开工作区 `local_root` 下的三个云状态文件并建立会话。
+    /// 在 Cloud 模式打开工作区 `workspace_root` 下的云状态文件并建立会话。
     ///
-    /// `client` 为已鉴权的传输实现，`username` 只用于展示上下文；本方法不会
-    /// 读取密钥链、不访问环境变量，也不发起任何网络请求。
+    /// 三个云状态文件放在 `workspace_root/.mazha-cloud/`，而路径映射与本地正文
+    /// 都以 `workspace_root` 为基准，避免把状态目录误当成文档目录（否则绑定会
+    /// 把文件写到 `.mazha-cloud/` 里）。`client` 为已鉴权的传输实现，`username`
+    /// 只用于展示上下文；本方法不会读取密钥链、不访问环境变量，也不发起任何网络请求。
     ///
     /// # Errors
     /// 状态文件目录创建失败或任一云状态文件损坏/版本不兼容时返回中文错误。
     pub fn new(
         client: Box<dyn CloudClient>,
-        local_root: &Path,
+        workspace_root: &Path,
         username: &str,
     ) -> Result<Self, String> {
         // 能构造会话意味着上层已完成「非空地址 + 已登录」门控；用非空哨兵地址
@@ -125,12 +198,13 @@ impl CloudSession {
             status: cloud_status_text(gate, outbox_count),
             ..CloudUiState::default()
         };
-        let local =
-            CloudLocal::open(local_root).map_err(|error| format!("打开云本地状态失败：{error}"))?;
+        let state_root = workspace_root.join(".mazha-cloud");
+        let local = CloudLocal::open(&state_root)
+            .map_err(|error| format!("打开云本地状态失败：{error}"))?;
         Ok(Self {
             client,
             local,
-            root: local_root.to_path_buf(),
+            root: workspace_root.to_path_buf(),
             username: username.to_owned(),
             state,
         })
@@ -169,8 +243,24 @@ impl CloudSession {
             .collect();
         space_rows.sort_by(|left, right| left.space_id.cmp(&right.space_id));
 
+        let mut folders = Vec::new();
         let mut documents = Vec::new();
         for space in &spaces {
+            let space_folders = self.client.list_folders(&space.space_id).map_err(|error| {
+                api_error(
+                    &format!("拉取知识库 {} 的文件夹列表失败", space.name),
+                    &error,
+                )
+            })?;
+            for folder in &space_folders {
+                folders.push(CloudFolderRow {
+                    folder_id: folder.folder_id.as_str().to_owned(),
+                    space_id: folder.space_id.as_str().to_owned(),
+                    parent_id: folder.parent_id.as_ref().map(|id| id.as_str().to_owned()),
+                    name: folder.name.clone(),
+                    sort_order: folder.sort_order,
+                });
+            }
             let docs = self
                 .client
                 .list_documents(&space.space_id, None)
@@ -178,24 +268,433 @@ impl CloudSession {
                     api_error(&format!("拉取知识库 {} 的文档列表失败", space.name), &error)
                 })?;
             for doc in &docs {
-                documents.push(self.doc_row(
-                    doc.doc_uuid.as_str(),
-                    doc.space_id.as_str(),
-                    &doc.title,
-                ));
+                documents.push(self.doc_row_from_meta(doc));
             }
         }
-        // 服务端返回顺序不稳定，固定按 (space_id, doc_uuid) 排序，UI 才不会跳动。
+        // 服务端返回顺序不稳定，固定按业务顺序排序，UI 才不会跳动。
+        folders.sort_by(|left, right| {
+            (&left.space_id, left.sort_order, &left.name, &left.folder_id).cmp(&(
+                &right.space_id,
+                right.sort_order,
+                &right.name,
+                &right.folder_id,
+            ))
+        });
         documents.sort_by(|left, right| {
-            (&left.space_id, &left.doc_uuid).cmp(&(&right.space_id, &right.doc_uuid))
+            (&left.space_id, left.sort_order, &left.title, &left.doc_uuid).cmp(&(
+                &right.space_id,
+                right.sort_order,
+                &right.title,
+                &right.doc_uuid,
+            ))
         });
 
         let outbox_count = self.local.outbox().len();
         self.state.spaces = space_rows;
+        self.state.folders = folders;
         self.state.documents = documents;
         self.state.outbox_count = outbox_count;
         self.state.status = cloud_status_text(self.state.gate, outbox_count);
         Ok(())
+    }
+
+    /// 新建知识库；成功后把行投影插入当前快照并返回。
+    ///
+    /// slug 由本地幂等键派生为纯 ASCII 短名，避免中文库名被服务端拒绝；
+    /// 展示名称仍使用用户输入。
+    ///
+    /// # Errors
+    /// 名称为空/过长或创建请求失败时返回中文错误。
+    pub fn create_space(&mut self, name: &str) -> Result<CloudSpaceRow, String> {
+        let name = clean_name(name, "知识库名称")?;
+        let request = CreateSpaceRequest {
+            slug: format!("space-{}", self.idempotency_key().as_str()),
+            name: name.clone(),
+            description: String::new(),
+            icon: None,
+            visibility: Visibility::Private,
+        };
+        let space = self
+            .client
+            .create_space(&request, &self.idempotency_key())
+            .map_err(|error| api_error("新建知识库失败", &error))?;
+        let row = CloudSpaceRow {
+            space_id: space.space_id.as_str().to_owned(),
+            name: space.name,
+            role: role_label(space.role).to_owned(),
+        };
+        if !self
+            .state
+            .spaces
+            .iter()
+            .any(|existing| existing.space_id == row.space_id)
+        {
+            self.state.spaces.push(row.clone());
+            self.state
+                .spaces
+                .sort_by(|left, right| left.space_id.cmp(&right.space_id));
+        }
+        Ok(row)
+    }
+
+    /// 重命名知识库（保留 `space_id`，不影响其中文档与分享）。
+    ///
+    /// # Errors
+    /// ID 非法、名称为空/过长或修改请求失败时返回中文错误。
+    pub fn rename_space(&mut self, space_id: &str, name: &str) -> Result<(), String> {
+        let space = parse_space_id(space_id)?;
+        let name = clean_name(name, "知识库名称")?;
+        let request = UpdateSpaceRequest {
+            name: Some(name.clone()),
+            description: None,
+            icon: None,
+            visibility: None,
+            sort_order: None,
+            archived: None,
+        };
+        let updated = self
+            .client
+            .update_space(&space, &request, &self.idempotency_key())
+            .map_err(|error| api_error("重命名知识库失败", &error))?;
+        if let Some(row) = self
+            .state
+            .spaces
+            .iter_mut()
+            .find(|row| row.space_id == updated.space_id.as_str())
+        {
+            row.name = updated.name;
+        }
+        Ok(())
+    }
+
+    /// 删除知识库；服务端拒绝非空或无权限时返回中文错误，不静默级联。
+    ///
+    /// # Errors
+    /// ID 非法或删除请求失败时返回中文错误。
+    pub fn delete_space(&mut self, space_id: &str) -> Result<(), String> {
+        let space = parse_space_id(space_id)?;
+        self.client
+            .delete_space(&space, &self.idempotency_key())
+            .map_err(|error| api_error("删除知识库失败", &error))?;
+        self.state.spaces.retain(|row| row.space_id != space.as_str());
+        self.state.folders.retain(|row| row.space_id != space.as_str());
+        self.state
+            .documents
+            .retain(|row| row.space_id != space.as_str());
+        Ok(())
+    }
+
+    /// 新建文件夹；`parent_id` 为 `None` 时创建在知识库根。
+    ///
+    /// # Errors
+    /// 名称为空/过长、ID 非法或创建请求失败时返回中文错误。
+    pub fn create_folder(
+        &mut self,
+        space_id: &str,
+        parent_id: Option<&str>,
+        name: &str,
+    ) -> Result<CloudFolderRow, String> {
+        let space = parse_space_id(space_id)?;
+        let parent = parse_optional_folder_id(parent_id)?;
+        let name = clean_name(name, "文件夹名称")?;
+        let request = CreateFolderRequest {
+            parent_id: parent,
+            name: name.clone(),
+            sort_order: 0,
+        };
+        let folder = self
+            .client
+            .create_folder(&space, &request, &self.idempotency_key())
+            .map_err(|error| api_error("新建文件夹失败", &error))?;
+        let row = CloudFolderRow {
+            folder_id: folder.folder_id.as_str().to_owned(),
+            space_id: folder.space_id.as_str().to_owned(),
+            parent_id: folder.parent_id.as_ref().map(|id| id.as_str().to_owned()),
+            name: folder.name,
+            sort_order: folder.sort_order,
+        };
+        if !self
+            .state
+            .folders
+            .iter()
+            .any(|existing| existing.folder_id == row.folder_id)
+        {
+            self.state.folders.push(row.clone());
+            self.sort_folders();
+        }
+        Ok(row)
+    }
+
+    /// 新建云文档元数据；正文保持为空，打开后按正常拉取/推送流程编辑。
+    ///
+    /// # Errors
+    /// 标题为空/过长、ID 非法或创建请求失败时返回中文错误。
+    pub fn create_document(
+        &mut self,
+        space_id: &str,
+        folder_id: Option<&str>,
+        title: &str,
+    ) -> Result<CloudDocRow, String> {
+        let space = parse_space_id(space_id)?;
+        let folder = parse_optional_folder_id(folder_id)?;
+        let title = clean_name(title, "文档标题")?;
+        let request = CreateDocumentRequest {
+            folder_id: folder,
+            title,
+            aliases: Vec::new(),
+            sort_order: 0,
+        };
+        let document = self
+            .client
+            .create_document(&space, &request, &self.idempotency_key())
+            .map_err(|error| api_error("新建云文档失败", &error))?;
+        let row = self.doc_row_from_meta(&document);
+        if !self
+            .state
+            .documents
+            .iter()
+            .any(|existing| existing.doc_uuid == row.doc_uuid)
+        {
+            self.state.documents.push(row.clone());
+            self.sort_documents();
+        }
+        Ok(row)
+    }
+
+    /// 重命名云文件夹（只改元数据，不移动、不删旧建新）。
+    ///
+    /// # Errors
+    /// ID 非法、名称为空/过长或修改请求失败时返回中文错误。
+    pub fn rename_folder(&mut self, folder_id: &str, name: &str) -> Result<(), String> {
+        let folder = parse_folder_id(folder_id)?;
+        let name = clean_name(name, "文件夹名称")?;
+        let request = UpdateFolderRequest {
+            name: Some(name.clone()),
+            sort_order: None,
+        };
+        let updated = self
+            .client
+            .update_folder(&folder, &request, &self.idempotency_key())
+            .map_err(|error| api_error("重命名文件夹失败", &error))?;
+        if let Some(row) = self
+            .state
+            .folders
+            .iter_mut()
+            .find(|row| row.folder_id == updated.folder_id.as_str())
+        {
+            row.name = updated.name;
+            row.sort_order = updated.sort_order;
+        }
+        self.sort_folders();
+        Ok(())
+    }
+
+    /// 删除云文件夹；服务端拒绝非空文件夹时返回中文错误，不静默级联。
+    ///
+    /// # Errors
+    /// ID 非法或删除请求失败时返回中文错误。
+    pub fn delete_folder(&mut self, folder_id: &str) -> Result<(), String> {
+        let folder = parse_folder_id(folder_id)?;
+        self.client
+            .delete_folder(&folder, &self.idempotency_key())
+            .map_err(|error| api_error("删除文件夹失败", &error))?;
+        self.state
+            .folders
+            .retain(|row| row.folder_id != folder.as_str());
+        Ok(())
+    }
+
+    /// 重命名云文档（保留 `doc_uuid`，不重建文档）。
+    ///
+    /// # Errors
+    /// ID 非法、标题为空/过长或修改请求失败时返回中文错误。
+    pub fn rename_document(&mut self, doc_uuid: &str, title: &str) -> Result<(), String> {
+        let uuid = parse_doc_uuid(doc_uuid)?;
+        let title = clean_name(title, "文档标题")?;
+        let request = UpdateDocumentRequest {
+            title: Some(title.clone()),
+            aliases: None,
+            sort_order: None,
+        };
+        let updated = self
+            .client
+            .update_document(&uuid, &request, &self.idempotency_key())
+            .map_err(|error| api_error("重命名云文档失败", &error))?;
+        if let Some(row) = self
+            .state
+            .documents
+            .iter_mut()
+            .find(|row| row.doc_uuid == updated.doc_uuid.as_str())
+        {
+            row.title = updated.title;
+            row.folder_id = updated.folder_id.as_ref().map(|id| id.as_str().to_owned());
+            row.sort_order = updated.sort_order;
+        }
+        self.sort_documents();
+        Ok(())
+    }
+
+    /// 软删除云文档；本地文件与映射保留，避免误删用户磁盘内容。
+    ///
+    /// # Errors
+    /// ID 非法或删除请求失败时返回中文错误。
+    pub fn delete_document(&mut self, doc_uuid: &str) -> Result<(), String> {
+        let uuid = parse_doc_uuid(doc_uuid)?;
+        self.client
+            .delete_document(&uuid, &self.idempotency_key())
+            .map_err(|error| api_error("删除云文档失败", &error))?;
+        self.state
+            .documents
+            .retain(|row| row.doc_uuid != uuid.as_str());
+        Ok(())
+    }
+
+    /// 为指定文档创建只读实时分享；返回的明文 token 只供 UI 立即展示一次。
+    ///
+    /// # Errors
+    /// ID 非法、文档不在当前快照或创建请求失败时返回中文错误。
+    pub fn create_share(&self, doc_uuid: &str) -> Result<CloudShareInfo, String> {
+        let uuid = parse_doc_uuid(doc_uuid)?;
+        let title = self
+            .state
+            .documents
+            .iter()
+            .find(|row| row.doc_uuid == uuid.as_str())
+            .map_or_else(|| "云文档".to_owned(), |row| row.title.clone());
+        let created = self
+            .client
+            .create_share(
+                &uuid,
+                &CreateShareRequest::default(),
+                &self.idempotency_key(),
+            )
+            .map_err(|error| api_error("创建分享链接失败", &error))?;
+        if created.token.is_empty() {
+            return Err("创建分享链接失败：服务端未返回一次性 token".to_owned());
+        }
+        Ok(CloudShareInfo {
+            title,
+            token: created.token,
+        })
+    }
+
+    /// 把尚未绑定的云文档落到工作区 `云空间/` 下的本地文件并建立映射。
+    ///
+    /// 生成的文件名只来自云端标题，且会清理路径分隔符与控制字符；若同名文件
+    /// 已存在则追加序号，绝不覆盖磁盘上的现有文件。首次落下时走
+    /// [`BindingDecision::AdoptCloud`]，因为目标文件是本方法刚创建的空占位。
+    ///
+    /// # Errors
+    /// ID 非法、读取云端元数据/正文失败、文件写入或状态落盘失败时返回中文错误。
+    pub fn materialize_document(&mut self, doc_uuid: &str) -> Result<CloudDocRow, String> {
+        let uuid = parse_doc_uuid(doc_uuid)?;
+        if let Some(relative) = self.local.map().path_for(&uuid) {
+            let path = self.root.join(&relative);
+            if path.is_file() {
+                let row = self.row_for_existing_document(&uuid, &path)?;
+                self.remember_local_path(&uuid, &row.local_path);
+                return Ok(row);
+            }
+            // 映射还在但本地文件被用户删了：在原相对路径重建占位并重新拉正文，
+            // 不另建新路径，否则 bind_document 会按“已绑定到其它文件”拒绝。
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| format!("重建云文档目录失败：{error}"))?;
+            }
+            fs::write(&path, b"").map_err(|error| format!("重建本地云文档占位失败：{error}"))?;
+            let row = self.bind_document(&path, uuid.as_str(), BindingDecision::AdoptCloud)?;
+            self.remember_local_path(&uuid, &row.local_path);
+            return Ok(row);
+        }
+
+        let meta = self
+            .client
+            .get_document(&uuid)
+            .map_err(|error| api_error("读取云文档信息失败", &error))?;
+        let dir = self.root.join("云空间");
+        fs::create_dir_all(&dir).map_err(|error| format!("创建云文档目录失败：{error}"))?;
+        let stem = sanitize_file_title(&meta.title);
+        let mut path = dir.join(format!("{stem}.md"));
+        let mut suffix = 2;
+        while path.exists() {
+            path = dir.join(format!("{stem} ({suffix}).md"));
+            suffix += 1;
+            if suffix > 1000 {
+                return Err("创建本地云文档副本失败：同名文件过多".to_owned());
+            }
+        }
+        // 先写空占位再走统一绑定：AdoptCloud 会把云端正文写回该占位文件。
+        fs::write(&path, b"").map_err(|error| format!("创建本地云文档占位失败：{error}"))?;
+        let row = self.bind_document(&path, uuid.as_str(), BindingDecision::AdoptCloud)?;
+        self.remember_local_path(&uuid, &row.local_path);
+        Ok(row)
+    }
+
+    /// 刷新后重新排好文件夹与文档，供侧栏稳定渲染。
+    fn sort_folders(&mut self) {
+        self.state.folders.sort_by(|left, right| {
+            (
+                &left.space_id,
+                &left.parent_id,
+                left.sort_order,
+                &left.name,
+                &left.folder_id,
+            )
+                .cmp(&(
+                    &right.space_id,
+                    &right.parent_id,
+                    right.sort_order,
+                    &right.name,
+                    &right.folder_id,
+                ))
+        });
+    }
+
+    /// 刷新后重新排好文档，供侧栏稳定渲染。
+    fn sort_documents(&mut self) {
+        self.state.documents.sort_by(|left, right| {
+            (
+                &left.space_id,
+                &left.folder_id,
+                left.sort_order,
+                &left.title,
+                &left.doc_uuid,
+            )
+                .cmp(&(
+                    &right.space_id,
+                    &right.folder_id,
+                    right.sort_order,
+                    &right.title,
+                    &right.doc_uuid,
+                ))
+        });
+    }
+
+    /// 已绑定路径仍存在时，从服务端元数据补全展示行。
+    fn row_for_existing_document(
+        &self,
+        uuid: &DocUuid,
+        path: &Path,
+    ) -> Result<CloudDocRow, String> {
+        let meta = self
+            .client
+            .get_document(uuid)
+            .map_err(|error| api_error("读取云文档信息失败", &error))?;
+        let mut row = self.doc_row_from_meta(&meta);
+        row.local_path = Some(path.to_string_lossy().into_owned());
+        Ok(row)
+    }
+
+    /// 把刚生成的本地路径写回当前 UI 快照，避免下次点击又拉一遍。
+    fn remember_local_path(&mut self, uuid: &DocUuid, local_path: &Option<String>) {
+        if let Some(row) = self
+            .state
+            .documents
+            .iter_mut()
+            .find(|row| row.doc_uuid == uuid.as_str())
+        {
+            row.local_path.clone_from(local_path);
+        }
     }
 
     /// 首次把本地文件显式绑定到云文档，按 `decision` 执行三选一计划。
@@ -290,7 +789,9 @@ impl CloudSession {
         Ok(CloudDocRow {
             doc_uuid: uuid.as_str().to_owned(),
             space_id: meta.space_id.as_str().to_owned(),
+            folder_id: meta.folder_id.as_ref().map(|id| id.as_str().to_owned()),
             title: meta.title.clone(),
+            sort_order: meta.sort_order,
             local_path: Some(local_path),
         })
     }
@@ -349,28 +850,32 @@ impl CloudSession {
         self.send_staged(&uuid, &staged)
     }
 
-    /// 中文全文搜索；结果只包含可见文档的稳定行投影，不含任何凭据。
+    /// 检查指定云文档的远端是否已经产生新版本。
+    ///
+    /// 只发起一次 `get_content` 读取并比较本地缓存基线（`etag` 与状态向量），
+    /// **不写盘、不更新缓存、不改变绑定关系**。UI 定时探测到变化后只显示提示，
+    /// 是否拉取仍由用户显式确认。没有本地缓存时视为有变化，因为该文档从未同步过。
     ///
     /// # Errors
-    /// 查询词非法或搜索请求失败时返回中文错误。
-    pub fn search(&self, q: &str) -> Result<Vec<CloudDocRow>, String> {
-        let query =
-            validate_search_query(q).map_err(|error| api_error("搜索关键词无效", &error))?;
-        let hits = self
+    /// 参数非法或读取云端正文失败时返回中文错误。
+    pub fn remote_changed(&self, doc_uuid: &str) -> Result<bool, String> {
+        let uuid = parse_doc_uuid(doc_uuid)?;
+        let body = self
             .client
-            .search(&query, None, SearchScope::All)
-            .map_err(|error| api_error("搜索云文档失败", &error))?;
-        Ok(hits
-            .iter()
-            .map(|hit| self.doc_row(hit.doc_uuid.as_str(), hit.space_id.as_str(), &hit.title))
-            .collect())
+            .get_content(&uuid, None)
+            .map_err(|error| api_error("检查云端更新失败", &error))?;
+        let Some(cached) = self.local.cache().get(&uuid) else {
+            return Ok(true);
+        };
+        // etag 与状态向量任一不同都说明服务端产生了新版本；两者都相同才是真正的无变化。
+        Ok(cached.etag != body.etag || cached.state_vector != body.state_vector)
     }
 
-    /// 历史列表的中文安全文本；摘要只来自服务端元数据，不含快照字节。
+    /// 历史快照列表；只返回摘要元数据，不含快照字节或分享 token。
     ///
     /// # Errors
     /// 参数非法或历史请求失败时返回中文错误。
-    pub fn history_lines(&self, doc_uuid: &str) -> Result<Vec<String>, String> {
+    pub fn revisions(&self, doc_uuid: &str) -> Result<Vec<CloudRevisionRow>, String> {
         let uuid = parse_doc_uuid(doc_uuid)?;
         let revisions = self
             .client
@@ -378,17 +883,12 @@ impl CloudSession {
             .map_err(|error| api_error("拉取历史列表失败", &error))?;
         Ok(revisions
             .iter()
-            .enumerate()
-            .map(|(index, revision)| {
-                format!(
-                    "{}．{}｜作者：{}｜时间（Unix 秒）：{}｜摘要：{}｜{} 字节",
-                    index + 1,
-                    revision.revision_id,
-                    revision.author,
-                    revision.created_at,
-                    revision.summary,
-                    revision.size_bytes
-                )
+            .map(|revision| CloudRevisionRow {
+                revision_id: revision.revision_id.clone(),
+                author: revision.author.as_str().to_owned(),
+                created_at: revision.created_at,
+                summary: revision.summary.clone(),
+                size_bytes: revision.size_bytes,
             })
             .collect())
     }
@@ -405,26 +905,24 @@ impl CloudSession {
         Ok(())
     }
 
-    /// 回收站列表的中文安全文本；不含实体快照与任何凭据。
+    /// 回收站条目列表；只含摘要视图，不含实体快照与任何凭据。
     ///
     /// # Errors
     /// 回收站请求失败时返回中文错误。
-    pub fn trash_lines(&self) -> Result<Vec<String>, String> {
+    pub fn trash_entries(&self) -> Result<Vec<CloudTrashRow>, String> {
         let entries = self
             .client
             .list_trash(None, 100)
             .map_err(|error| api_error("拉取回收站失败", &error))?;
         Ok(entries
             .iter()
-            .map(|entry| {
-                format!(
-                    "{}｜{}｜{}｜删除时间（Unix 秒）：{}｜计划清理：{}",
-                    entry.trash_id,
-                    entry.entity_type,
-                    entry.title,
-                    entry.deleted_at,
-                    entry.purge_after
-                )
+            .map(|entry| CloudTrashRow {
+                trash_id: entry.trash_id.clone(),
+                entity_id: entry.entity_id.clone(),
+                entity_type: entry.entity_type.clone(),
+                title: entry.title.clone(),
+                deleted_at: entry.deleted_at,
+                purge_after: entry.purge_after,
             })
             .collect())
     }
@@ -448,19 +946,43 @@ impl CloudSession {
     /// # Errors
     /// 用量请求失败时返回中文错误。
     pub fn usage_text(&self) -> Result<String, String> {
-        let report = self
-            .client
-            .usage()
-            .map_err(|error| api_error("拉取用量信息失败", &error))?;
-        Ok(format!(
-            "知识库：{}｜文档：{}｜附件：{} 字节｜分享：{}｜历史：{}｜回收站：{}",
+        let report = self.usage_report()?;
+        Ok(Self::format_usage_report(
             report.spaces,
             report.documents,
             report.assets_bytes,
             report.shares,
             report.revisions,
-            report.trash_entries
+            report.trash_entries,
         ))
+    }
+
+    /// 拉取用量汇总报告；计数由服务端聚合，不含凭据。
+    ///
+    /// # Errors
+    /// 用量请求失败时返回中文错误。
+    pub fn usage_report(&self) -> Result<mazha_cloud_api::UsageReport, String> {
+        self.client
+            .usage()
+            .map_err(|error| api_error("拉取用量信息失败", &error))
+    }
+
+    /// 将用量计数格式化为面板展示文本。
+    ///
+    /// 允许调用方传入用户可见的空间/文档/回收站数量，避免实例级聚合计数
+    /// 在桌面个人面板中造成误解。
+    #[must_use]
+    pub fn format_usage_report(
+        spaces: u64,
+        documents: u64,
+        assets_bytes: u64,
+        shares: u64,
+        revisions: u64,
+        trash_entries: u64,
+    ) -> String {
+        format!(
+            "知识库：{spaces}｜文档：{documents}｜附件：{assets_bytes} 字节｜分享：{shares}｜历史：{revisions}｜回收站：{trash_entries}"
+        )
     }
 
     /// 生成一次逻辑写操作的合法幂等键：时间戳 + 进程内序号 + 随机化后缀。
@@ -540,16 +1062,19 @@ impl CloudSession {
         Ok(normalized)
     }
 
-    /// 由云文档元数据与本地映射构造一行投影。
-    fn doc_row(&self, doc_uuid: &str, space_id: &str, title: &str) -> CloudDocRow {
-        let local_path = DocUuid::new(doc_uuid)
-            .ok()
-            .and_then(|uuid| self.local.map().path_for(&uuid))
+    /// 由服务端元数据与本地映射构造一行投影。
+    fn doc_row_from_meta(&self, document: &mazha_cloud_api::Document) -> CloudDocRow {
+        let local_path = self
+            .local
+            .map()
+            .path_for(&document.doc_uuid)
             .map(|relative| self.root.join(relative).to_string_lossy().into_owned());
         CloudDocRow {
-            doc_uuid: doc_uuid.to_owned(),
-            space_id: space_id.to_owned(),
-            title: title.to_owned(),
+            doc_uuid: document.doc_uuid.as_str().to_owned(),
+            space_id: document.space_id.as_str().to_owned(),
+            folder_id: document.folder_id.as_ref().map(|id| id.as_str().to_owned()),
+            title: document.title.clone(),
+            sort_order: document.sort_order,
             local_path,
         }
     }
@@ -568,6 +1093,67 @@ fn role_label(role: Option<SpaceRole>) -> &'static str {
 /// 解析外部传入的文档 ID，并把错误统一为中文。
 fn parse_doc_uuid(raw: &str) -> Result<DocUuid, String> {
     DocUuid::new(raw).map_err(|error| format!("云文档 ID 无效：{error}"))
+}
+
+/// 解析知识库 ID。
+fn parse_space_id(raw: &str) -> Result<SpaceId, String> {
+    SpaceId::new(raw).map_err(|error| format!("知识库 ID 无效：{error}"))
+}
+
+/// 解析文件夹 ID。
+fn parse_folder_id(raw: &str) -> Result<FolderId, String> {
+    FolderId::new(raw).map_err(|error| format!("文件夹 ID 无效：{error}"))
+}
+
+/// 解析可选文件夹 ID；空串按 `None`（知识库根）处理。
+fn parse_optional_folder_id(raw: Option<&str>) -> Result<Option<FolderId>, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => parse_folder_id(value).map(Some),
+    }
+}
+
+/// 校验并裁剪用户输入的名称；拒绝空串、控制字符与过长标题。
+fn clean_name(raw: &str, label: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(format!("{label}不能为空"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(format!("{label}不能包含控制字符"));
+    }
+    if name.chars().count() > 120 {
+        return Err(format!("{label}不能超过 120 个字符"));
+    }
+    Ok(name.to_owned())
+}
+
+/// 把云端标题变成安全的单段文件名；保留中文，替换路径分隔符与常见非法字符。
+fn sanitize_file_title(raw: &str) -> String {
+    let mut title: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    title = title
+        .trim_matches(|ch: char| ch == '.' || ch.is_whitespace())
+        .to_owned();
+    if title.is_empty() {
+        title = "云文档".to_owned();
+    }
+    if title.chars().count() > 80 {
+        title = title.chars().take(80).collect();
+    }
+    if title.ends_with(".md") {
+        title.truncate(title.len() - 3);
+    }
+    title
 }
 
 /// 把服务端错误包装成中文动作文案，并先抹掉可能夹带的 token/密码。
@@ -681,6 +1267,8 @@ mod tests {
         spaces: Vec<KnowledgeBase>,
         /// 文档列表夹具，按 `space_id` 索引。
         docs: BTreeMap<String, Vec<CloudDocument>>,
+        /// 文件夹列表夹具；`list_folders` 按所属知识库过滤。
+        folders: Vec<Folder>,
         /// `get_content` 回传的固定正文（保证重复拉取是同一基线）。
         body: DocBody,
         /// `post_content` 成功时回传的正文。
@@ -753,8 +1341,13 @@ mod tests {
         fn delete_space(&self, _: &SpaceId, _: &IdempotencyKey) -> Result<(), CloudApiError> {
             stub()
         }
-        fn list_folders(&self, _: &SpaceId) -> Result<Vec<Folder>, CloudApiError> {
-            stub()
+        fn list_folders(&self, space_id: &SpaceId) -> Result<Vec<Folder>, CloudApiError> {
+            Ok(self
+                .folders
+                .iter()
+                .filter(|folder| &folder.space_id == space_id)
+                .cloned()
+                .collect())
         }
         fn create_folder(
             &self,
@@ -993,6 +1586,7 @@ mod tests {
         FakeClient {
             spaces: vec![space],
             docs,
+            folders: Vec::new(),
             body,
             post_response: response,
             post_error: None,
@@ -1157,6 +1751,7 @@ mod tests {
         let boxed = Box::new(FakeClient {
             spaces: Vec::new(),
             docs: BTreeMap::new(),
+            folders: Vec::new(),
             body,
             post_response,
             post_error: Some(CloudApiError::BadRequest(
@@ -1223,6 +1818,7 @@ mod tests {
         let boxed = Box::new(FakeClient {
             spaces: Vec::new(),
             docs: BTreeMap::new(),
+            folders: Vec::new(),
             body,
             post_response,
             post_error: None,
@@ -1250,7 +1846,7 @@ mod tests {
         assert!(!error.contains("hunter2"), "不得泄露密码：{error}");
     }
 
-    /// 用量、搜索、历史、回收站都返回安全中文文本；幂等键合法且进程内唯一。
+    /// 用量、历史、回收站都返回安全中文文本；幂等键合法且进程内唯一。
     #[test]
     fn read_only_commands_and_idempotency_key_are_safe() {
         let dir = tempfile::tempdir().expect("临时目录");
@@ -1259,13 +1855,12 @@ mod tests {
         let session = session_with(&dir, &uuid, &space, "云端正文", "本地正文");
         assert!(
             session
-                .history_lines(uuid.as_str())
+                .revisions(uuid.as_str())
                 .expect("历史列表")
                 .is_empty()
         );
-        assert!(session.trash_lines().expect("回收站").is_empty());
+        assert!(session.trash_entries().expect("回收站").is_empty());
         assert!(session.usage_text().expect("用量").contains("知识库：1"));
-        assert!(session.search("中文").expect("搜索").is_empty());
 
         let first = session.idempotency_key();
         let second = session.idempotency_key();
@@ -1277,5 +1872,97 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-')
         );
         assert!(first.as_str().len() <= 128);
+    }
+
+    /// 刷新必须把多级文件夹并入投影，并保留父子关系；排序按业务字段（而非服务端顺序）。
+    #[test]
+    fn refresh_projects_folders_with_parent_links() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let uuid = DocUuid::new("doc-文件夹").expect("合法 ID");
+        let space = SpaceId::new("space-甲").expect("合法 ID");
+        let mut client = server_fixture(&uuid, &space, "云端正文", "本地正文");
+        let root_folder = FolderId::new("dir-甲").expect("合法 ID");
+        client.folders = vec![
+            Folder {
+                folder_id: FolderId::new("dir-乙").expect("合法 ID"),
+                space_id: space.clone(),
+                parent_id: Some(root_folder.clone()),
+                name: "子文件夹".to_owned(),
+                sort_order: 0,
+            },
+            Folder {
+                folder_id: root_folder.clone(),
+                space_id: space.clone(),
+                parent_id: None,
+                name: "资料".to_owned(),
+                sort_order: 2,
+            },
+            Folder {
+                folder_id: FolderId::new("dir-丙").expect("合法 ID"),
+                space_id: space.clone(),
+                parent_id: None,
+                name: "归档".to_owned(),
+                sort_order: 1,
+            },
+        ];
+        let mut session =
+            CloudSession::new(Box::new(client), dir.path(), "测试用户").expect("构造会话");
+        session.refresh().expect("刷新成功");
+
+        let names: Vec<&str> = session
+            .state()
+            .folders
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect();
+        // refresh 以 sort_order 为第一业务排序键：0(子) → 1(归档) → 2(资料)。
+        assert_eq!(names, vec!["子文件夹", "归档", "资料"]);
+        let child = session
+            .state()
+            .folders
+            .iter()
+            .find(|row| row.name == "子文件夹")
+            .expect("子文件夹行");
+        assert_eq!(child.parent_id.as_deref(), Some(root_folder.as_str()));
+    }
+
+    /// 首次打开云文档：正文落到工作区 `云空间/`，映射写进 `.mazha-cloud/`；
+    /// 再次打开必须复用同一路径，不覆盖也不重复建文件。
+    #[test]
+    fn materialize_document_writes_body_and_reuses_path() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let uuid = DocUuid::new("doc-落地").expect("合法 ID");
+        let space = SpaceId::new("space-甲").expect("合法 ID");
+        let mut session = session_with(&dir, &uuid, &space, "云端正文", "本地正文");
+
+        let row = session
+            .materialize_document(uuid.as_str())
+            .expect("首次落地成功");
+        let local = row.local_path.clone().expect("必须有本地路径");
+        let path = std::path::PathBuf::from(&local);
+        assert!(
+            path.starts_with(dir.path().join("云空间")),
+            "云文档应落在工作区云空间目录：{local}"
+        );
+        assert_eq!(fs::read_to_string(&path).expect("读落地文件"), "云端正文");
+        assert!(
+            dir.path().join(".mazha-cloud").is_dir(),
+            "状态文件必须位于工作区 .mazha-cloud"
+        );
+
+        let again = session
+            .materialize_document(uuid.as_str())
+            .expect("二次落地成功");
+        assert_eq!(again.local_path, Some(local), "重复打开必须复用原路径");
+    }
+
+    /// 名称校验与文件名清理：空/控制字符拒绝，路径分隔符与非法字符替换成下划线。
+    #[test]
+    fn names_and_file_titles_are_sanitized() {
+        assert!(super::clean_name("   ", "文件夹名称").is_err());
+        assert!(super::clean_name("坏\u{0007}名", "文件夹名称").is_err());
+        assert_eq!(super::sanitize_file_title("a/b:c*?"), "a_b_c__");
+        assert_eq!(super::sanitize_file_title("  ...  "), "云文档");
+        assert_eq!(super::sanitize_file_title("标题.md"), "标题");
     }
 }
