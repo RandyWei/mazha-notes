@@ -174,13 +174,62 @@ pub struct CloudSession {
     state: CloudUiState,
 }
 
+/// 将用户名规整为可安全作为目录名的片段，避免路径穿越与特殊字符污染。
+fn sanitize_cloud_username(username: &str) -> String {
+    let mut safe: String = username
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() || safe == "." || safe == ".." {
+        safe = "_user".to_owned();
+    }
+    safe
+}
+
+/// 旧版 `.mazha-cloud/` 平铺状态文件迁移到按用户名隔离的子目录。
+///
+/// 只在新目录尚无状态文件、旧目录存在平铺状态文件时迁移；迁移失败不阻断登录。
+fn migrate_legacy_cloud_state(base: &Path, state_root: &Path) {
+    const FILES: [&str; 3] = ["cloud-map.bin", "cloud-outbox.bin", "cloud-cache.bin"];
+    let new_has_state = FILES.iter().any(|name| state_root.join(name).exists());
+    if new_has_state {
+        return;
+    }
+    let old_has_state = FILES.iter().any(|name| base.join(name).is_file());
+    if !old_has_state {
+        return;
+    }
+    if std::fs::create_dir_all(state_root).is_err() {
+        return;
+    }
+    for name in FILES {
+        let from = base.join(name);
+        if !from.is_file() {
+            continue;
+        }
+        let to = state_root.join(name);
+        if to.exists() {
+            continue;
+        }
+        if std::fs::rename(&from, &to).is_err() {
+            let _ = std::fs::copy(&from, &to).map(|_| std::fs::remove_file(&from));
+        }
+    }
+}
+
 impl CloudSession {
     /// 在 Cloud 模式打开工作区 `workspace_root` 下的云状态文件并建立会话。
     ///
-    /// 三个云状态文件放在 `workspace_root/.mazha-cloud/`，而路径映射与本地正文
-    /// 都以 `workspace_root` 为基准，避免把状态目录误当成文档目录（否则绑定会
-    /// 把文件写到 `.mazha-cloud/` 里）。`client` 为已鉴权的传输实现，`username`
-    /// 只用于展示上下文；本方法不会读取密钥链、不访问环境变量，也不发起任何网络请求。
+    /// 状态文件放在 `workspace_root/.mazha-cloud/<username>/`，按用户名隔离，
+    /// 避免同一台机器上不同账号共享绑定/缓存/outbox。路径映射与本地正文仍以
+    /// `workspace_root` 为基准。`client` 为已鉴权的传输实现；本方法不会读取
+    /// 密钥链、不访问环境变量，也不发起任何网络请求。
     ///
     /// # Errors
     /// 状态文件目录创建失败或任一云状态文件损坏/版本不兼容时返回中文错误。
@@ -198,7 +247,10 @@ impl CloudSession {
             status: cloud_status_text(gate, outbox_count),
             ..CloudUiState::default()
         };
-        let state_root = workspace_root.join(".mazha-cloud");
+        let base = workspace_root.join(".mazha-cloud");
+        let safe_username = sanitize_cloud_username(username);
+        let state_root = base.join(safe_username);
+        migrate_legacy_cloud_state(&base, &state_root);
         let local = CloudLocal::open(&state_root)
             .map_err(|error| format!("打开云本地状态失败：{error}"))?;
         Ok(Self {

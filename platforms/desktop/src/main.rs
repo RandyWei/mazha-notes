@@ -2993,12 +2993,28 @@ fn init_cloud_session(settings: &Settings, workspace_root: Option<&Path>) -> Opt
 
 /// 按本地文件路径从云会话状态中找已绑定的 `doc_uuid`（纯查表，不访问网络）。
 fn cloud_uuid_for_path(session: &CloudSession, path: Option<&Path>) -> Option<String> {
-    let target = path?.to_string_lossy().into_owned();
+    let path = path?;
+    let target = path.to_string_lossy().into_owned();
+    let canonical = path.canonicalize().ok();
     session
         .state()
         .documents
         .iter()
-        .find(|row| row.local_path.as_deref() == Some(target.as_str()))
+        .find(|row| {
+            let Some(local) = row.local_path.as_deref() else {
+                return false;
+            };
+            if local == target {
+                return true;
+            }
+            let Some(canonical) = canonical.as_ref() else {
+                return false;
+            };
+            PathBuf::from(local)
+                .canonicalize()
+                .ok()
+                .is_some_and(|p| &p == canonical)
+        })
         .map(|row| row.doc_uuid.clone())
 }
 
@@ -7240,12 +7256,13 @@ impl DocView {
         {
             return commands;
         }
-        commands.push(mk("云空间：登录…", "", CloudLogin));
         if self.cloud_session.is_some() {
             commands.extend([
                 mk("云空间：退出登录", "", CloudLogout),
                 mk("云空间：用量", "", CloudUsage),
             ]);
+        } else {
+            commands.push(mk("云空间：登录…", "", CloudLogin));
         }
         commands
     }
@@ -7935,6 +7952,8 @@ impl DocView {
                         Ok(()) => "本地已保存并推送云端".to_owned(),
                         Err(error) => format!("本地已保存，云推送待重试：{error}"),
                     };
+                } else if self.cloud_session.is_some() {
+                    self.cloud_notice = "本地已保存（当前文件未绑定云空间）".to_owned();
                 }
                 // 当前标签标题直接从 `self` 实时读取；`tabs[active]` 在切走时统一回写，
                 // 这里不能调用 `sync_current_tab`（它会把 `self.doc` move 走）。
