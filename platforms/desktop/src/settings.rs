@@ -1,6 +1,7 @@
 //! 桌面外观设置：主题模式、正文字体/字号、等宽字体/字号。
 //!
-//! 设置保存在系统配置目录下的 `Mazha/settings.json`，每次修改即时落盘。
+//! 设置保存在系统配置目录下的 `icu.bughub.app.mazha/settings.json`，每次修改即时落盘。
+//! 兼容读取旧版 `Mazha/settings.json`（仅读取迁移，后续保存写入新路径）。
 //! 命令面板与快捷键只改本结构，渲染层再据此覆盖 gpui-kit 主题与编辑区字体。
 
 use serde::{Deserialize, Serialize};
@@ -116,6 +117,10 @@ impl Settings {
     pub fn load() -> Self {
         let mut settings = settings_path()
             .and_then(|path| std::fs::read(path).ok())
+            .or_else(|| {
+                legacy_settings_path()
+                    .and_then(|path| std::fs::read(path).ok())
+            })
             .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
             .unwrap_or_default();
         settings.normalize();
@@ -244,6 +249,8 @@ fn next_font(
 }
 
 /// 设置文件路径：优先 `MAZHA_SETTINGS_PATH`，否则按平台惯例放到用户配置目录。
+///
+/// 统一使用包名目录 `icu.bughub.app.mazha`；兼容读取旧版 `Mazha/settings.json`。
 pub fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("MAZHA_SETTINGS_PATH") {
         return Some(PathBuf::from(path));
@@ -252,7 +259,7 @@ pub fn settings_path() -> Option<PathBuf> {
     {
         let home = PathBuf::from(std::env::var_os("HOME")?);
         Some(
-            home.join("Library/Application Support/Mazha")
+            home.join("Library/Application Support/icu.bughub.app.mazha")
                 .join("settings.json"),
         )
     }
@@ -267,6 +274,22 @@ pub fn settings_path() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
         Some(base.join("mazha").join("settings.json"))
+    }
+}
+
+/// 旧版设置路径（仅用于兼容读取）。
+fn legacy_settings_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        Some(
+            home.join("Library/Application Support/Mazha")
+                .join("settings.json"),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 

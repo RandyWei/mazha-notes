@@ -1295,7 +1295,14 @@ impl CloudStore for PgStore {
                 &[],
             )?
             .get(0);
-        let shares: i64 = client.query_one("SELECT COUNT(*) FROM shares", &[])?.get(0);
+        // 分享数只统计未撤销且未过期的活跃链接，与 UsageReport 契约一致。
+        let now = crate::model::now_secs();
+        let shares: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM shares WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $1)",
+                &[&now],
+            )?
+            .get(0);
         let revisions: i64 = client
             .query_one("SELECT COUNT(*) FROM revisions", &[])?
             .get(0);

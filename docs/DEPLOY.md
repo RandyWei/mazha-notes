@@ -29,6 +29,8 @@ compose 已包含：
 - `server`：本仓库 `Dockerfile` 构建的多阶段镜像，只绑定 `127.0.0.1:8788`，资产落在命名卷 `assdata`。
 - 服务端启动时会**自动幂等执行全部只增迁移**（001–004），无需手动 init；需要手动诊断时用 `mzctl`（§5）。
 
+> 网络受限或 CPU / 内存受限的机器上，`--build` 可能遇到镜像拉取失败或 Rust 编译卡死；这类环境的实测排障见 §9。
+
 也可以用单二进制部署（不走 Docker）：安装 PostgreSQL 15+，然后：
 
 ```bash
@@ -145,3 +147,91 @@ assets/<hash[0..2]>/<hash>   # 内容寻址资产副本
 - 文档与正文可通过导出接口按 `doc_uuid` 逐篇导出（HTML / PDF / DOCX / EPUB），整库可导出带 manifest 的 ZIP（含附件）。
 - 附件按内容寻址，导入时改写链接为 `/assets/<hash>`；`doc_uuid` 稳定，恢复 / 回滚不漂移。
 - 用 `mzctl backup` 得到的转储 + 资产副本可在全新机器 `mzctl restore`，实现完整迁出，不锁数据、不锁功能。
+
+## 9. 受限环境实测排障（低配 / 内网机器）
+
+本节来自一台 16 GB 内存、4 CPU、Docker VM 仅 2 CPU / 8 GB 的 macOS 机器上的真实部署记录。默认按 §1 构建即可；只有遇到下述现象才需要应用这些适配。
+
+### 9.1 构建报找不到 `vendor/jetscii`
+
+`Cargo.toml` 的 `[patch.crates-io]` 指向仓库内 `vendor/jetscii-0.4.4`，若 Dockerfile 只 `COPY crates/` 而漏了 `COPY vendor/ vendor/`，容器内 `cargo build --release --locked` 必然失败。确认构建上下文含 `vendor/`，且 Dockerfile 在 `cargo build` 之前有以下一行（该修复已进入 `main`，commit `3af1f14`）：
+
+```dockerfile
+COPY vendor/ vendor/
+```
+
+用 `git archive` 等导出干净快照部署时，同样要确保 `vendor/` 被打进归档。
+
+### 9.2 镜像拉取失败（`failed to fetch anonymous token`）
+
+从该网络拉 Docker Hub 官方镜像反复报 `read: connection reset by peer`（`rust:1-slim`、`debian:bookworm-slim` 均失败）。可行做法是从镜像加速站拉取后重打 tag：
+
+```bash
+docker pull m.daocloud.io/docker.io/library/rust:1-slim
+docker tag  m.daocloud.io/docker.io/library/rust:1-slim rust:1-slim
+docker pull m.daocloud.io/docker.io/library/postgres:16-alpine
+docker tag  m.daocloud.io/docker.io/library/postgres:16-alpine postgres:16-alpine
+```
+
+- 修改 `~/.docker/daemon.json` 的 `registry-mirrors` 未必生效（实测仍走匿名 token 失败），改动前先备份、失败后恢复。
+- 运行阶段若 `debian:bookworm-slim` 一直拉不下来，可临时改用 `rust:1-slim` 作为运行镜像（基于 Debian、自带 CA 证书）。这属于**临时适配**，正式镜像仍以仓库 `Dockerfile` 为准。
+
+### 9.3 编译卡死 / 大量 swap
+
+默认并行编译 Typst 相关依赖时会把 Docker VM 的 swap 打满、长时间停在同一个 crate。降为单作业后一次构建成功（约 53 分钟，日志时间戳持续增长即健康，不要中断）：
+
+```dockerfile
+ENV CARGO_BUILD_JOBS=1
+```
+
+判断“卡死”还是“慢”：`tail -f` 构建日志，只要出现新的 `Compiling xxx` 时间戳就在推进；`cargo build` 阶段的 manifest warning（如 `unused_workspace_package_fields`、`missing_lints_inheritance`）是警告，不是错误。
+
+### 9.4 数据库初始化慢导致健康检查 starting
+
+`postgres:16-alpine` 首次初始化 `initdb` 在 post-bootstrap 阶段可能耗时约 1 分钟，期间 `docker compose up` 停在各容器 `Waiting`，`pg_isready` 报 `no response`。日志里 `WARNING: no usable system locales were found` 非致命。等待到 `docker inspect` 显示 `healthy` 后，`server` 会自动启动，无需干预。宿主机上另一个已停止的旧 `postgres` 容器占用 `5432` 宿主端口不冲突——compose 的 `db` 只绑定容器网络、`server` 只绑回环 `127.0.0.1:8788`。
+
+### 9.5 验收要点
+
+部署完成后可用以下请求快速核对（详细用例可复用验收脚本 `acceptance.sh`）：
+
+```bash
+curl http://127.0.0.1:8788/healthz     # {"status":"ok","version":"..."} → HTTP 200
+curl http://127.0.0.1:8788/metrics     # mazha_cloud_up 1（无需 token）
+curl http://127.0.0.1:8788/api/v1/instance   # hosted=false、content_protocol、capabilities
+```
+
+注意：**所有写请求（POST / PATCH / DELETE）必须带 `Idempotency-Key` 请求头**，包括 `auth/register`、`auth/login`。重复运行验收脚本时要用时间戳生成唯一的 key 与 slug，否则会命中幂等缓存或触发 `conflict`。本次实测 23 项检查全部通过（健康 / 实例 / 指标、登录、知识库与多级文件夹、中文导入与 dry-run、中文搜索、导出 roundtrip、文档级分享的 CSP 与 `noindex`、用量、历史 / 回收站、4xx 诊断）。
+
+### 9.6 备份 / 恢复：pg 客户端大版本必须匹配服务端
+
+`mzctl backup/restore` 直接调用系统 PATH 里的 `pg_dump` / `pg_restore`，而镜像运行阶段**默认不含**这些工具（见 §5）。在容器内安装时务必让客户端大版本与数据库服务端匹配（本例服务端为 `postgres:16-alpine`）：
+
+- 在 Debian 13（如临时用的 `rust:1-slim`）上 `apt-get install postgresql-client` 默认装 **PG17**。PG17 的 `pg_dump` 会把 `SET transaction_timeout = 0;`（PG17 新增参数）写进 dump，PG16 服务端 `pg_restore` 时报 `unrecognized configuration parameter "transaction_timeout"` 并以退出码 1 中止，`mzctl` 随即判恢复失败（此时库可能已被部分改写）。
+- 正解是从 pgdg 源装匹配版本并把二进制链到 PATH（容器内需 `root` 执行）：
+
+```bash
+# 前提：已 curl 官方 key 到 /usr/share/keyrings/postgresql.gpg，并加入 trixie-pgdg 源
+apt-get install -y postgresql-client-16
+ln -sf /usr/lib/postgresql/16/bin/pg_dump  /usr/local/bin/pg_dump
+ln -sf /usr/lib/postgresql/16/bin/pg_restore /usr/local/bin/pg_restore
+```
+
+- 正式 `debian:bookworm-slim` 运行阶段默认 PG15 客户端，对 PG16 服务端无此问题；本坑仅在临时改用 `rust:1-slim`（trixie）时出现。
+- 判定"版本错配"而非项目 bug：`pg_restore -f - <dump> | grep transaction_timeout` 命中即证。
+
+### 9.7 运维验收实测结果（同一台远程机器）
+
+在真实 Postgres 上完成 C7 运维项，`mzctl` 全部通过：
+
+| 项 | 结果 |
+| --- | --- |
+| `mzctl migrate` 连跑两次 | 幂等，均登记版本 1–4 |
+| `mzctl check` | 打印 1–4 与 14 张表行数，连接串脱敏 `***` |
+| `backup` → `verify` | 清单 version 1 + dump SHA-256 + 资产副本，`verify` 通过 |
+| 清单泄露检查 | 无密码 / 连接串 / 凭据 |
+| 篡改 `database.dump` 一字节后 `verify` | 报「摘要不匹配」并退出码 1 |
+| 备份目录非空时重跑 `backup` | 拒绝覆盖 |
+| 归档一个空间（spaces 3→2）后 `restore` | 精确恢复到 3/3，退出码 0 |
+| `mzctl bill self-hosted\|starter\|pro\|auto` | 只读中文用量，`auto` 推荐最小档（starter） |
+| `GET /metrics` / `/healthz` | `mazha_cloud_up 1`（无凭据）/ `{"status":"ok"}` |
+| 限流压测单测 | `rate_limiter_never_oversells_under_contention` 通过（本地纯逻辑） |

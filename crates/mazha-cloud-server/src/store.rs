@@ -165,7 +165,9 @@ pub trait CloudStore: Send + Sync {
     fn count_shares_for_doc(&self, doc_uuid: &str) -> Result<u64>;
     /// 统计全部附件字节数；资产按哈希去重，重复引用不重复计费。
     fn asset_bytes_total(&self) -> Result<u64>;
-    /// 汇总实例用量，口径与上面的单项计数一致，供 usage 接口一次性读取。
+    /// 汇总实例用量，供 usage 接口一次性读取。
+    ///
+    /// 分享数只统计未撤销且未过期的活跃链接；其余口径与同名单项计数一致。
     fn usage_counts(&self) -> Result<UsageCounts>;
 
     /// 读取幂等键对应的历史响应。
@@ -979,7 +981,15 @@ impl CloudStore for InMemoryCloudStore {
 
     fn usage_counts(&self) -> Result<UsageCounts> {
         // 先取分享计数并释放分享锁，再取主状态锁，避免两把锁嵌套导致死锁。
-        let shares = u64::try_from(self.lock_shares()?.len()).unwrap_or(u64::MAX);
+        // 分享数只统计未撤销且未过期的活跃链接，与 UsageReport 契约一致。
+        let now = crate::model::now_secs();
+        let shares = u64::try_from(
+            self.lock_shares()?
+                .values()
+                .filter(|share| share.is_active_at(now))
+                .count(),
+        )
+        .unwrap_or(u64::MAX);
         let state = self.lock()?;
         Ok(UsageCounts {
             spaces: u64::try_from(state.spaces.len()).unwrap_or(u64::MAX),
@@ -1444,6 +1454,7 @@ mod tests {
 
         assert_eq!(store.count_documents_in_space("space-a").unwrap(), 2);
         assert_eq!(store.count_documents_in_space("space-b").unwrap(), 0);
+        // count_shares_for_doc 含已撤销但未清理的行；usage_counts.shares 只计活跃分享。
         assert_eq!(store.count_shares_for_doc("doc-a").unwrap(), 2);
         assert_eq!(store.asset_bytes_total().unwrap(), 300);
         assert_eq!(store.count_revisions("doc-a").unwrap(), 2);
@@ -1453,7 +1464,7 @@ mod tests {
                 spaces: 2,
                 documents: 2,
                 assets_bytes: 300,
-                shares: 2,
+                shares: 1,
                 revisions: 2,
                 trash_entries: 1,
             }

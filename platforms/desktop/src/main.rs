@@ -42,7 +42,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::base::h_flex;
 use gpui_kit::component::scroll::Scrollbar;
@@ -73,11 +73,13 @@ mod oblique;
 mod settings;
 
 // C6 云空间接线：Local-only 时这些类型一个都不会被构造（见 `init_cloud_session`）。
-use cloud::{CloudGate, CloudSession, cloud_gate};
+use cloud::{
+    CloudDocRow, CloudFolderRow, CloudGate, CloudRevisionRow, CloudSession, CloudShareInfo,
+    CloudTrashRow, cloud_gate,
+};
 use cloud_token::CloudTokenStore;
 use mazha_cloud_api::{CloudClient, LoginRequest};
 use mazha_cloud_http::HttpClient;
-use mazha_cloud_local::BindingDecision;
 use settings::{FONT_STEP, Settings, ThemePreference, clamp_font_size, clamp_mono_font_size};
 
 /// 未指定文件时的内置示例文档（覆盖主要语法，便于肉眼验收投影渲染）。
@@ -160,6 +162,8 @@ struct Palette {
     border: Hsla,
     /// 背景。
     background: Hsla,
+    /// 浮层/面板底色（不透明，与页面背景区分）。
+    panel_bg: Hsla,
     /// 弱底色（图片占位、表格/图表块背景）。
     subtle: Hsla,
     /// 行内代码底色（经 `TextRun.background_color` 由 gpui 逐视觉行绘制）。
@@ -230,6 +234,8 @@ impl Palette {
             accent: theme.accent,
             border: theme.border,
             background: theme.background,
+            // 浮层面板底色：使用不透明 secondary，保证与页面背景有对比。
+            panel_bg: theme.secondary,
             // 弱底色：取 muted 的低透明度版本，深浅主题都可见
             subtle: Hsla {
                 a: 0.25,
@@ -281,6 +287,7 @@ impl Palette {
             accent: fg,
             border: fg,
             background: fg,
+            panel_bg: fg,
             subtle: fg,
             code_bg: fg,
             code_block_bg: fg,
@@ -2538,6 +2545,8 @@ struct WorkspaceSearchState {
     skipped: usize,
     /// 是否因结果上限被截断。
     truncated: bool,
+    /// IME 组合区间（query 内 UTF-8 字节）；无组合时为 None。
+    marked: Option<Range<usize>>,
 }
 
 /// 全工作区搜索的一条命中（带文件信息，供 UI 与跳转使用）。
@@ -2567,6 +2576,212 @@ struct PaletteState {
     query: String,
     /// 当前选中项下标（过滤后列表内）。
     selected: usize,
+    /// IME 组合区间（query 内 UTF-8 字节）；无组合时为 None。
+    marked: Option<Range<usize>>,
+    /// 命令列表滚动句柄（方向键选中时滚动跟随）。
+    scroll: gpui::ScrollHandle,
+}
+
+/// 云空间登录弹窗状态（命令面板“登录云空间”触发）。
+#[derive(Default)]
+struct CloudLoginDialogState {
+    /// 弹窗是否展开。
+    open: bool,
+    /// 用户名输入。
+    username: String,
+    /// 密码输入（明文仅驻留内存，渲染时掩码）。
+    password: String,
+    /// `true` = 焦点在密码框；`false` = 焦点在用户名框。
+    focus_password: bool,
+    /// 表单内联错误提示。
+    error: String,
+    /// IME 组合区间（当前焦点字段 UTF-8 字节）；无组合时为 None。
+    marked: Option<Range<usize>>,
+}
+
+/// 云树节点：右键菜单与弹窗共用的稳定目标。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CloudTreeTarget {
+    /// 知识库节点。
+    Space { space_id: String },
+    /// 文件夹节点；`parent_id` 为 `None` 表示知识库根。
+    Folder {
+        folder_id: String,
+        space_id: String,
+        parent_id: Option<String>,
+    },
+    /// 文档节点。
+    Document {
+        doc_uuid: String,
+        space_id: String,
+        folder_id: Option<String>,
+    },
+}
+
+impl CloudTreeTarget {
+    /// 云树展开集合中的稳定键（文档不可展开，返回 `None`）。
+    fn expand_key(&self) -> Option<String> {
+        match self {
+            Self::Space { space_id } => Some(format!("space:{space_id}")),
+            Self::Folder { folder_id, .. } => Some(format!("folder:{folder_id}")),
+            Self::Document { .. } => None,
+        }
+    }
+}
+
+/// 云树一行（由 [`DocView::cloud_tree_rows`] 从只读快照展开）。
+#[derive(Clone, Debug)]
+struct CloudTreeRow {
+    /// 缩进深度（知识库为 0）。
+    depth: usize,
+    /// 节点目标。
+    target: CloudTreeTarget,
+    /// 展示名称。
+    label: String,
+    /// 右侧弱化说明（角色、已绑定标记等）。
+    detail: String,
+    /// 当前是否已展开（文档恒为 `false`）。
+    expanded: bool,
+    /// 是否还有子节点（决定是否显示展开箭头）。
+    has_children: bool,
+}
+
+/// 云树右键菜单动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloudMenuAction {
+    OpenDocument,
+    PullDocument,
+    ShareDocument,
+    NewFolder,
+    NewDocument,
+    Rename,
+    Delete,
+}
+
+/// 云树右键菜单状态：目标 + 窗口坐标。
+struct CloudContextMenuState {
+    /// 菜单作用的节点。
+    target: CloudTreeTarget,
+    /// 鼠标右键位置（窗口坐标）。
+    position: Point<Pixels>,
+}
+
+/// 云空间输入弹窗要执行的写操作。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CloudPromptKind {
+    NewSpace,
+    NewFolder {
+        space_id: String,
+        parent_id: Option<String>,
+    },
+    NewDocument {
+        space_id: String,
+        folder_id: Option<String>,
+    },
+    RenameSpace {
+        space_id: String,
+    },
+    RenameFolder {
+        folder_id: String,
+    },
+    RenameDocument {
+        doc_uuid: String,
+    },
+}
+
+/// 云空间输入弹窗状态（新建/重命名共用，不持久化任何输入）。
+#[derive(Default)]
+struct CloudPromptState {
+    /// 弹窗是否展开。
+    open: bool,
+    /// 待执行操作。
+    kind: Option<CloudPromptKind>,
+    /// 标题。
+    title: String,
+    /// 说明文字。
+    hint: String,
+    /// 当前输入。
+    value: String,
+    /// 内联错误。
+    error: String,
+    /// IME 组合区间（UTF-8 字节）。
+    marked: Option<Range<usize>>,
+}
+
+/// 左侧栏的两个互斥视图：本地资源管理器与云空间。
+///
+/// 同一时刻只渲染其中一个，避免两个列表同时占高、互相挤压。Local-only 时
+/// 强制停留在 [`SidebarMode::Resources`]，且不显示切换入口。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarMode {
+    /// 本地文件树。
+    Resources,
+    /// 云空间知识库/文件夹/文档树。
+    Cloud,
+}
+
+/// 定时探测到的云文档远端更新。
+///
+/// 只保存定位信息；是否拉取由用户点击横幅后另行确认，探测本身不修改文件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CloudRemoteUpdate {
+    /// 远端已更新的云文档 ID。
+    doc_uuid: String,
+    /// 该文档当前绑定的本地文件路径。
+    path: PathBuf,
+    /// 展示用标题。
+    title: String,
+}
+
+/// 文档历史面板状态。
+///
+/// 列表只含服务端摘要元数据，不缓存快照正文；`confirm` 表示已选中版本后的
+/// 二次确认阶段，避免一次点击就改写云端。
+#[derive(Default)]
+struct CloudHistoryState {
+    /// 面板是否展开。
+    open: bool,
+    /// 当前文档的云文档 ID。
+    doc_uuid: String,
+    /// 展示用文档标题。
+    title: String,
+    /// 历史快照摘要列表（服务端返回顺序）。
+    rows: Vec<CloudRevisionRow>,
+    /// 当前选中的行下标。
+    selected: Option<usize>,
+    /// 是否进入回滚二次确认。
+    confirm: bool,
+    /// 面板内联错误。
+    error: String,
+}
+
+/// 纯函数：把 Unix 秒格式化为相对时间，供历史面板显示。
+///
+/// 不引入日期库；历史面板只需要让用户快速判断新旧，相对时间已足够。
+fn format_revision_time(created_at: i64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64);
+    let delta = now.saturating_sub(created_at).max(0);
+    if delta < 60 {
+        "刚刚".to_owned()
+    } else if delta < 3_600 {
+        format!("{} 分钟前", delta / 60)
+    } else if delta < 86_400 {
+        format!("{} 小时前", delta / 3_600)
+    } else {
+        format!("{} 天前", delta / 86_400)
+    }
+}
+
+/// 纯函数：把回收站 `entity_type` 小写英文名转成中文标签。
+fn cloud_entity_type_label(raw: &str) -> &'static str {
+    match raw {
+        "document" => "文档",
+        "folder" => "文件夹",
+        "space" => "知识库",
+        _ => "条目",
+    }
 }
 
 /// 命令面板条目：标题 + 快捷键提示 + 动作标签。
@@ -2609,20 +2824,10 @@ enum PaletteAction {
     MonoFontSizeUp,
     MonoFontSizeDown,
     ResetAppearance,
-    // C6 云空间命令：只有配置服务地址后才出现在面板与菜单中。
+    // C6 云空间命令：只保留登录、退出登录与用量；刷新/拉取/推送/历史/回收站
+    // 全部收敛到侧栏云面板与文档历史入口，避免命令面板里出现重复且易误触的入口。
     CloudLogin,
     CloudLogout,
-    CloudRefresh,
-    CloudPull,
-    CloudPush,
-    CloudBindImport,
-    CloudBindAdopt,
-    CloudBindCopy,
-    CloudSearch,
-    CloudHistory,
-    CloudTrash,
-    CloudRestoreRevision,
-    CloudRestoreTrash,
     CloudUsage,
 }
 
@@ -2764,17 +2969,20 @@ const DEFAULT_STATUS_HINT: &str =
 /// C6 硬门控：服务地址为空时立即返回，绝不构造云对象、不读令牌/钥匙串。
 ///
 /// 只有确认进入 Cloud 模式后才读取令牌；令牌缺失时交由上层显示「未登录」。
-fn init_cloud_session(settings: &Settings) -> Option<CloudSession> {
+fn init_cloud_session(settings: &Settings, workspace_root: Option<&Path>) -> Option<CloudSession> {
     if cloud_gate(&settings.cloud_server_url, false) == CloudGate::LocalOnly {
         return None;
     }
     let store = CloudTokenStore::new("icu.bughub.app.mazha");
     let token = store.load()?;
     let client = HttpClient::new(settings.cloud_server_url.clone()).with_token(token);
-    // 云状态文件固定放在当前工作目录的 `.mazha-cloud/`，与 Local-only 文档目录隔离。
-    let root = std::env::current_dir()
-        .unwrap_or_default()
-        .join(".mazha-cloud");
+    // 云状态与落盘文档统一放在 Application Support；workspace_root 仅用于迁移旧版
+    // 工作区 `.mazha-cloud/` 与 `云空间/` 数据。Local-only 分支在上面已返回，不构造会话、
+    // 不读令牌、也不产生任何云状态目录。
+    let root = workspace_root
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
     match CloudSession::new(Box::new(client), &root, &settings.cloud_username) {
         Ok(session) => Some(session),
         Err(error) => {
@@ -2784,26 +2992,122 @@ fn init_cloud_session(settings: &Settings) -> Option<CloudSession> {
     }
 }
 
-/// 把命令面板输入解析为「用户名 密码」；多余空白按分隔符处理，密码不回显。
-fn parse_cloud_credentials(query: &str) -> Option<(&str, &str)> {
-    let mut parts = query.split_whitespace();
-    let username = parts.next()?;
-    let password = parts.next()?;
-    if parts.next().is_some() || username.is_empty() || password.is_empty() {
-        return None;
-    }
-    Some((username, password))
-}
-
 /// 按本地文件路径从云会话状态中找已绑定的 `doc_uuid`（纯查表，不访问网络）。
 fn cloud_uuid_for_path(session: &CloudSession, path: Option<&Path>) -> Option<String> {
-    let target = path?.to_string_lossy().into_owned();
+    let path = path?;
+    let target = path.to_string_lossy().into_owned();
+    let canonical = path.canonicalize().ok();
     session
         .state()
         .documents
         .iter()
-        .find(|row| row.local_path.as_deref() == Some(target.as_str()))
+        .find(|row| {
+            let Some(local) = row.local_path.as_deref() else {
+                return false;
+            };
+            if local == target {
+                return true;
+            }
+            let Some(canonical) = canonical.as_ref() else {
+                return false;
+            };
+            PathBuf::from(local)
+                .canonicalize()
+                .ok()
+                .is_some_and(|p| &p == canonical)
+        })
         .map(|row| row.doc_uuid.clone())
+}
+
+/// 递归收集某个知识库/文件夹下的子文件夹与文档，生成扁平树行。
+///
+/// 服务端理论上不允许文件夹成环；这里仍用 `visited` 兜底，遇到坏数据时
+/// 不会无限递归，也不会重复渲染同一文件夹。
+struct CloudTreeWalk<'a> {
+    /// 全量文件夹快照。
+    folders: &'a [CloudFolderRow],
+    /// 全量文档快照。
+    documents: &'a [CloudDocRow],
+    /// 已展开节点键（`space:<id>` / `folder:<id>`）。
+    expanded: &'a HashSet<String>,
+    /// 已访问文件夹，防止坏数据成环。
+    visited: HashSet<String>,
+    /// 递归产出的扁平树行。
+    rows: Vec<CloudTreeRow>,
+}
+
+impl<'a> CloudTreeWalk<'a> {
+    /// 基于只读快照创建一次遍历。
+    fn new(
+        folders: &'a [CloudFolderRow],
+        documents: &'a [CloudDocRow],
+        expanded: &'a HashSet<String>,
+    ) -> Self {
+        Self {
+            folders,
+            documents,
+            expanded,
+            visited: HashSet::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    /// 递归展开 `parent_id` 下的文件夹与文档；只展开调用时已标记展开的节点。
+    fn collect(&mut self, space_id: &str, parent_id: Option<&str>, depth: usize) {
+        for folder in self.folders.iter().filter(|folder| {
+            folder.space_id == space_id && folder.parent_id.as_deref() == parent_id
+        }) {
+            if !self.visited.insert(folder.folder_id.clone()) {
+                continue;
+            }
+            let expand_key = format!("folder:{}", folder.folder_id);
+            let is_expanded = self.expanded.contains(&expand_key);
+            let has_children = self.folders.iter().any(|child| {
+                child.space_id == space_id
+                    && child.parent_id.as_deref() == Some(folder.folder_id.as_str())
+            }) || self.documents.iter().any(|doc| {
+                doc.space_id == space_id
+                    && doc.folder_id.as_deref() == Some(folder.folder_id.as_str())
+            });
+            self.rows.push(CloudTreeRow {
+                depth,
+                target: CloudTreeTarget::Folder {
+                    folder_id: folder.folder_id.clone(),
+                    space_id: folder.space_id.clone(),
+                    parent_id: folder.parent_id.clone(),
+                },
+                label: folder.name.clone(),
+                detail: String::new(),
+                expanded: is_expanded,
+                has_children,
+            });
+            if is_expanded {
+                self.collect(space_id, Some(&folder.folder_id), depth + 1);
+            }
+        }
+        for doc in self
+            .documents
+            .iter()
+            .filter(|doc| doc.space_id == space_id && doc.folder_id.as_deref() == parent_id)
+        {
+            self.rows.push(CloudTreeRow {
+                depth,
+                target: CloudTreeTarget::Document {
+                    doc_uuid: doc.doc_uuid.clone(),
+                    space_id: doc.space_id.clone(),
+                    folder_id: doc.folder_id.clone(),
+                },
+                label: doc.title.clone(),
+                detail: if doc.local_path.is_some() {
+                    "已缓存".to_owned()
+                } else {
+                    String::new()
+                },
+                expanded: false,
+                has_children: false,
+            });
+        }
+    }
 }
 
 /// 纯函数：D83 导出状态提示，导出失败时用强调色显示。
@@ -3244,6 +3548,34 @@ struct DocView {
     cloud_session: Option<CloudSession>,
     /// 云操作结果的中文提示，直接显示在状态栏。
     cloud_notice: String,
+    /// 云空间登录弹窗（命令面板触发，避免凭据写入命令查询）。
+    cloud_login_dialog: CloudLoginDialogState,
+    /// 云树中已展开的知识库/文件夹键（`space:<id>` / `folder:<id>`）。
+    cloud_expanded: HashSet<String>,
+    /// 云树右键菜单。
+    cloud_menu: Option<CloudContextMenuState>,
+    /// 云空间新建/重命名输入弹窗。
+    cloud_prompt: CloudPromptState,
+    /// 创建分享后的一次性 token 展示；关闭即丢弃，绝不写入设置或日志。
+    cloud_share: Option<CloudShareInfo>,
+    /// 删除云文件夹/文档前的确认目标。
+    cloud_delete_confirm: Option<CloudTreeTarget>,
+    /// 云文档自动保存防抖任务；新的编辑会替换旧任务，丢弃即取消。
+    cloud_auto_save_task: Option<Task<()>>,
+    /// 左侧栏当前视图：本地资源管理器或云空间（互斥）。
+    sidebar_mode: SidebarMode,
+    /// 定时探测到远端更新时的提示状态；`None` 表示无待处理更新。
+    cloud_remote_update: Option<CloudRemoteUpdate>,
+    /// 60 秒轮询任务；无会话时会自行退出，登录后重新启动。
+    _cloud_auto_refresh_task: Task<()>,
+    /// 文档历史面板。
+    cloud_history: CloudHistoryState,
+    /// 云空间回收站摘要列表。
+    cloud_trash_rows: Vec<CloudTrashRow>,
+    /// 回收站分区是否展开。
+    cloud_trash_open: bool,
+    /// 云空间用量文本（聚合计数）。
+    cloud_usage: String,
     #[allow(dead_code)]
     tabs: Vec<Tab>,
     #[allow(dead_code)]
@@ -3312,6 +3644,10 @@ struct DocView {
     find: FindState,
     /// 全工作区搜索状态（`Cmd+Shift+F` 展开，D40）。
     workspace_search: WorkspaceSearchState,
+    /// 全工作区搜索防抖序号：仅最新一次搜索结果可写回。
+    workspace_search_seq: usize,
+    /// 全工作区搜索后台任务（防抖 + 后台扫描）。
+    _workspace_search_task: Task<()>,
     /// 工作区根（文件树）
     workspace_root: Option<PathBuf>,
     /// Workspace（本地文件系统）
@@ -3457,7 +3793,7 @@ impl DocView {
             read_failed,
         };
         // C6：只有服务地址非空才进入云分支；Local-only 连令牌存储都不构造。
-        let cloud_session = init_cloud_session(&settings);
+        let cloud_session = init_cloud_session(&settings, ws_root.as_deref());
         let focus = cx.focus_handle();
         let focus_sub = cx.on_focus(&focus, window, |view, _, cx| view.start_blink(cx));
         let blur_sub = cx.on_blur(&focus, window, |view, _, cx| view.stop_blink(cx));
@@ -3470,6 +3806,20 @@ impl DocView {
         Self {
             cloud_session,
             cloud_notice: String::new(),
+            cloud_login_dialog: CloudLoginDialogState::default(),
+            cloud_expanded: HashSet::new(),
+            cloud_menu: None,
+            cloud_prompt: CloudPromptState::default(),
+            cloud_share: None,
+            cloud_delete_confirm: None,
+            cloud_auto_save_task: None,
+            sidebar_mode: SidebarMode::Resources,
+            cloud_remote_update: None,
+            _cloud_auto_refresh_task: Task::ready(()),
+            cloud_history: CloudHistoryState::default(),
+            cloud_trash_rows: Vec::new(),
+            cloud_trash_open: false,
+            cloud_usage: String::new(),
             tabs: vec![t],
             active: 0,
             path: path.cloned(),
@@ -3500,6 +3850,8 @@ impl DocView {
             highlighter: None,
             find: FindState::default(),
             workspace_search: WorkspaceSearchState::default(),
+            workspace_search_seq: 0,
+            _workspace_search_task: Task::ready(()),
             workspace_root: ws_root,
             workspace: ws,
             tree_open: true,
@@ -3559,6 +3911,973 @@ impl DocView {
         if let Err(error) = self.settings.save() {
             eprintln!("保存外观设置失败：{error}");
         }
+    }
+
+    /// 打开云空间登录弹窗（凭据不走命令面板查询，避免误触发和泄露）。
+    fn open_cloud_login_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cmd_palette.open = false;
+        self.workspace_search.open = false;
+        self.find.open = false;
+        self.cloud_login_dialog.open = true;
+        self.cloud_login_dialog.username.clear();
+        self.cloud_login_dialog.password.clear();
+        self.cloud_login_dialog.focus_password = false;
+        self.cloud_login_dialog.error.clear();
+        self.cloud_login_dialog.marked = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// 关闭云空间登录弹窗。
+    fn close_cloud_login_dialog(&mut self, cx: &mut Context<Self>) {
+        self.cloud_login_dialog.open = false;
+        self.cloud_login_dialog.password.clear();
+        self.cloud_login_dialog.error.clear();
+        self.cloud_login_dialog.marked = None;
+        cx.notify();
+    }
+
+    /// 提交云空间登录；成功后保存令牌、初始化会话并刷新。
+    fn submit_cloud_login_dialog(&mut self, cx: &mut Context<Self>) {
+        let username = self.cloud_login_dialog.username.trim().to_owned();
+        let password = self.cloud_login_dialog.password.clone();
+        if username.is_empty() || password.is_empty() {
+            self.cloud_login_dialog.error = "请输入用户名和密码".to_owned();
+            cx.notify();
+            return;
+        }
+        let client = HttpClient::new(self.settings.cloud_server_url.clone());
+        match client.login(&LoginRequest {
+            username: username.clone(),
+            password: password.clone(),
+        }) {
+            Ok(issued) => {
+                let store = CloudTokenStore::new("icu.bughub.app.mazha");
+                if let Err(error) = store.save(&issued.token) {
+                    self.cloud_login_dialog.error = format!("保存云令牌失败：{error}");
+                    cx.notify();
+                    return;
+                }
+                let authed = HttpClient::new(self.settings.cloud_server_url.clone())
+                    .with_token(issued.token);
+                let root = self
+                    .workspace_root
+                    .clone()
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_default();
+                match CloudSession::new(Box::new(authed), &root, &username) {
+                    Ok(mut session) => {
+                        self.cloud_notice = match session.refresh() {
+                            Ok(()) => "云空间已登录并同步完成".to_owned(),
+                            Err(error) => format!("云空间已登录，刷新失败：{error}"),
+                        };
+                        self.cloud_session = Some(session);
+                        self.cloud_login_dialog.open = false;
+                        self.cloud_login_dialog.password.clear();
+                        self.cloud_login_dialog.error.clear();
+                        // 持久化登录用户名（仅用户名，不含令牌/密码），用于下次启动定位同一用户云缓存。
+                        if self.settings.cloud_username != username {
+                            self.settings.cloud_username = username.clone();
+                            if let Err(error) = self.settings.save() {
+                                eprintln!("保存云用户名失败：{error}");
+                            }
+                        }
+                        // 登录成功后才启动轮询与摘要刷新；Local-only/未登录不会走到这里。
+                        self.start_cloud_auto_refresh(cx);
+                        self.refresh_cloud_summary(cx);
+                        // 立即检查当前打开的云文档是否有远端更新，避免等待首个 60s 周期。
+                        let _ = self.check_cloud_remote_change(cx);
+                    }
+                    Err(error) => {
+                        self.cloud_login_dialog.error = format!("云会话初始化失败：{error}");
+                    }
+                }
+            }
+            Err(error) => {
+                self.cloud_login_dialog.error = format!("登录失败：{error}");
+            }
+        }
+        cx.notify();
+    }
+
+    /// 把云侧栏快照展开成可渲染的树行（知识库 → 文件夹 → 文档）。
+    ///
+    /// 只读会话快照；不会发网络请求。展开状态保存在 `cloud_expanded`，
+    /// 键使用稳定 ID，重命名后不会丢失。
+    fn cloud_tree_rows(&self, session: &CloudSession) -> Vec<CloudTreeRow> {
+        let state = session.state();
+        let mut rows = Vec::new();
+        for space in &state.spaces {
+            let expand_key = format!("space:{}", space.space_id);
+            let expanded = self.cloud_expanded.contains(&expand_key);
+            let has_children = state
+                .folders
+                .iter()
+                .any(|folder| folder.space_id == space.space_id && folder.parent_id.is_none())
+                || state
+                    .documents
+                    .iter()
+                    .any(|doc| doc.space_id == space.space_id && doc.folder_id.is_none());
+            rows.push(CloudTreeRow {
+                depth: 0,
+                target: CloudTreeTarget::Space {
+                    space_id: space.space_id.clone(),
+                },
+                label: space.name.clone(),
+                detail: space.role.clone(),
+                expanded,
+                has_children,
+            });
+            if expanded {
+                // 每个知识库独立遍历：visited 在知识库内兜底，避免跨库误去重。
+                let mut walk =
+                    CloudTreeWalk::new(&state.folders, &state.documents, &self.cloud_expanded);
+                walk.collect(&space.space_id, None, 1);
+                rows.append(&mut walk.rows);
+            }
+        }
+        rows
+    }
+
+    /// 打开云树右键菜单，并把坐标限制在窗口内，避免菜单跑到屏幕外。
+    fn open_cloud_menu(
+        &mut self,
+        target: CloudTreeTarget,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport = window.viewport_size();
+        let x = position
+            .x
+            .clamp(px(8.), (viewport.width - px(228.)).max(px(8.)));
+        let y = position
+            .y
+            .clamp(px(8.), (viewport.height - px(240.)).max(px(8.)));
+        self.cloud_menu = Some(CloudContextMenuState {
+            target,
+            position: point(x, y),
+        });
+        cx.notify();
+    }
+
+    /// 关闭云树右键菜单。
+    fn close_cloud_menu(&mut self, cx: &mut Context<Self>) {
+        self.cloud_menu = None;
+        cx.notify();
+    }
+
+    /// 切换知识库/文件夹的展开状态；键使用稳定 ID，重命名不会丢失展开。
+    fn toggle_cloud_expanded(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.cloud_expanded.remove(&key) {
+            self.cloud_expanded.insert(key);
+        }
+        cx.notify();
+    }
+
+    /// 某个节点可用的右键菜单项；空间与文件夹/文档的菜单不同。
+    fn cloud_menu_items(target: &CloudTreeTarget) -> Vec<(CloudMenuAction, &'static str)> {
+        match target {
+            CloudTreeTarget::Space { .. } => vec![
+                (CloudMenuAction::NewFolder, "新建文件夹…"),
+                (CloudMenuAction::NewDocument, "新建文档…"),
+                (CloudMenuAction::Rename, "重命名知识库…"),
+                (CloudMenuAction::Delete, "删除知识库…"),
+            ],
+            CloudTreeTarget::Folder { .. } => vec![
+                (CloudMenuAction::NewFolder, "新建子文件夹…"),
+                (CloudMenuAction::NewDocument, "新建文档…"),
+                (CloudMenuAction::Rename, "重命名…"),
+                (CloudMenuAction::Delete, "删除文件夹…"),
+            ],
+            CloudTreeTarget::Document { .. } => vec![
+                (CloudMenuAction::OpenDocument, "打开文档"),
+                (CloudMenuAction::PullDocument, "拉取云端最新"),
+                (CloudMenuAction::ShareDocument, "创建分享链接…"),
+                (CloudMenuAction::Rename, "重命名…"),
+                (CloudMenuAction::Delete, "删除文档…"),
+            ],
+        }
+    }
+
+    /// 执行云树右键菜单动作；菜单先关闭，失败只写状态栏提示。
+    fn run_cloud_menu_action(
+        &mut self,
+        action: CloudMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.cloud_menu.take() else {
+            return;
+        };
+        let target = menu.target;
+        match action {
+            CloudMenuAction::OpenDocument => {
+                if let CloudTreeTarget::Document { doc_uuid, .. } = target {
+                    self.open_cloud_document(&doc_uuid, cx);
+                }
+            }
+            CloudMenuAction::PullDocument => {
+                if let CloudTreeTarget::Document { doc_uuid, .. } = target {
+                    self.pull_cloud_document(&doc_uuid, cx);
+                }
+            }
+            CloudMenuAction::ShareDocument => {
+                if let CloudTreeTarget::Document { doc_uuid, .. } = &target {
+                    self.create_cloud_share(doc_uuid, cx);
+                }
+            }
+            CloudMenuAction::NewFolder => {
+                let (space_id, parent_id) = match &target {
+                    CloudTreeTarget::Space { space_id } => (space_id.clone(), None),
+                    CloudTreeTarget::Folder {
+                        space_id,
+                        folder_id,
+                        ..
+                    } => (space_id.clone(), Some(folder_id.clone())),
+                    CloudTreeTarget::Document {
+                        space_id,
+                        folder_id,
+                        ..
+                    } => (space_id.clone(), folder_id.clone()),
+                };
+                self.open_cloud_prompt(
+                    CloudPromptKind::NewFolder {
+                        space_id,
+                        parent_id,
+                    },
+                    String::new(),
+                    window,
+                    cx,
+                );
+            }
+            CloudMenuAction::NewDocument => {
+                let (space_id, folder_id) = match &target {
+                    CloudTreeTarget::Space { space_id } => (space_id.clone(), None),
+                    CloudTreeTarget::Folder {
+                        space_id,
+                        folder_id,
+                        ..
+                    } => (space_id.clone(), Some(folder_id.clone())),
+                    CloudTreeTarget::Document {
+                        space_id,
+                        folder_id,
+                        ..
+                    } => (space_id.clone(), folder_id.clone()),
+                };
+                self.open_cloud_prompt(
+                    CloudPromptKind::NewDocument {
+                        space_id,
+                        folder_id,
+                    },
+                    String::new(),
+                    window,
+                    cx,
+                );
+            }
+            CloudMenuAction::Rename => {
+                let initial = self.cloud_target_label(&target);
+                let kind = match &target {
+                    CloudTreeTarget::Space { space_id } => CloudPromptKind::RenameSpace {
+                        space_id: space_id.clone(),
+                    },
+                    CloudTreeTarget::Folder { folder_id, .. } => CloudPromptKind::RenameFolder {
+                        folder_id: folder_id.clone(),
+                    },
+                    CloudTreeTarget::Document { doc_uuid, .. } => CloudPromptKind::RenameDocument {
+                        doc_uuid: doc_uuid.clone(),
+                    },
+                };
+                self.open_cloud_prompt(kind, initial, window, cx);
+            }
+            CloudMenuAction::Delete => {
+                self.cloud_delete_confirm = Some(target);
+                cx.notify();
+            }
+        }
+    }
+
+    /// 从当前快照取节点展示名（重命名弹窗预填）。
+    fn cloud_target_label(&self, target: &CloudTreeTarget) -> String {
+        let Some(session) = self.cloud_session.as_ref() else {
+            return String::new();
+        };
+        let state = session.state();
+        match target {
+            CloudTreeTarget::Space { space_id } => state
+                .spaces
+                .iter()
+                .find(|row| &row.space_id == space_id)
+                .map_or_else(String::new, |row| row.name.clone()),
+            CloudTreeTarget::Folder { folder_id, .. } => state
+                .folders
+                .iter()
+                .find(|row| &row.folder_id == folder_id)
+                .map_or_else(String::new, |row| row.name.clone()),
+            CloudTreeTarget::Document { doc_uuid, .. } => state
+                .documents
+                .iter()
+                .find(|row| &row.doc_uuid == doc_uuid)
+                .map_or_else(String::new, |row| row.title.clone()),
+        }
+    }
+
+    /// 若本地文件已绑定云文档，返回可用于云右键菜单的目标。
+    fn cloud_menu_target_for_path(&self, path: &Path) -> Option<CloudTreeTarget> {
+        let session = self.cloud_session.as_ref()?;
+        let uuid = cloud_uuid_for_path(session, Some(path))?;
+        let doc = session
+            .state()
+            .documents
+            .iter()
+            .find(|row| row.doc_uuid == uuid)?;
+        Some(CloudTreeTarget::Document {
+            doc_uuid: doc.doc_uuid.clone(),
+            space_id: doc.space_id.clone(),
+            folder_id: doc.folder_id.clone(),
+        })
+    }
+
+    /// 打开云空间新建/重命名输入弹窗。
+    fn open_cloud_prompt(
+        &mut self,
+        kind: CloudPromptKind,
+        initial: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (title, hint) = match &kind {
+            CloudPromptKind::NewSpace => ("新建知识库", "输入知识库名称；创建后出现在云空间列表。"),
+            CloudPromptKind::NewFolder { .. } => {
+                ("新建文件夹", "输入文件夹名称；可继续右键创建子文件夹。")
+            }
+            CloudPromptKind::NewDocument { .. } => {
+                ("新建云文档", "输入文档标题；创建后可打开并编辑正文。")
+            }
+            CloudPromptKind::RenameSpace { .. } => {
+                ("重命名知识库", "只修改名称，知识库内文档与分享链接保持不变。")
+            }
+            CloudPromptKind::RenameFolder { .. } => {
+                ("重命名文件夹", "只修改云端名称，不移动、不重建文件夹。")
+            }
+            CloudPromptKind::RenameDocument { .. } => {
+                ("重命名云文档", "只修改标题，doc_uuid 与分享链接保持不变。")
+            }
+        };
+        self.cloud_menu = None;
+        self.cloud_prompt = CloudPromptState {
+            open: true,
+            kind: Some(kind),
+            title: title.to_owned(),
+            hint: hint.to_owned(),
+            value: initial,
+            error: String::new(),
+            marked: None,
+        };
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// 关闭云空间输入弹窗（不执行任何写操作）。
+    fn close_cloud_prompt(&mut self, cx: &mut Context<Self>) {
+        self.cloud_prompt.open = false;
+        self.cloud_prompt.kind = None;
+        self.cloud_prompt.value.clear();
+        self.cloud_prompt.error.clear();
+        self.cloud_prompt.marked = None;
+        cx.notify();
+    }
+
+    /// 提交云空间输入弹窗：成功后就地更新快照并展开新节点。
+    fn submit_cloud_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.cloud_prompt.kind.clone() else {
+            self.close_cloud_prompt(cx);
+            return;
+        };
+        let value = self.cloud_prompt.value.trim().to_owned();
+        if value.is_empty() {
+            self.cloud_prompt.error = "请输入名称".to_owned();
+            cx.notify();
+            return;
+        }
+        let Some(session) = self.cloud_session.as_mut() else {
+            self.cloud_prompt.error = "云空间未登录，请先登录".to_owned();
+            cx.notify();
+            return;
+        };
+        // 成功时返回 (状态栏提示, 需要展开的树节点键)。
+        let result: Result<(String, Option<String>), String> = match kind {
+            CloudPromptKind::NewSpace => session.create_space(&value).map(|row| {
+                (
+                    format!("已新建知识库：{}", row.name),
+                    Some(format!("space:{}", row.space_id)),
+                )
+            }),
+            CloudPromptKind::NewFolder {
+                space_id,
+                parent_id,
+            } => session
+                .create_folder(&space_id, parent_id.as_deref(), &value)
+                .map(|row| {
+                    let key = parent_id
+                        .as_ref()
+                        .map_or_else(|| format!("space:{space_id}"), |id| format!("folder:{id}"));
+                    (format!("已新建文件夹：{}", row.name), Some(key))
+                }),
+            CloudPromptKind::NewDocument {
+                space_id,
+                folder_id,
+            } => session
+                .create_document(&space_id, folder_id.as_deref(), &value)
+                .map(|row| {
+                    let key = folder_id
+                        .as_ref()
+                        .map_or_else(|| format!("space:{space_id}"), |id| format!("folder:{id}"));
+                    (format!("已新建云文档：{}", row.title), Some(key))
+                }),
+            CloudPromptKind::RenameSpace { space_id } => {
+                session.rename_space(&space_id, &value).map(|()| {
+                    (
+                        format!("已重命名知识库：{value}"),
+                        Some(format!("space:{space_id}")),
+                    )
+                })
+            }
+            CloudPromptKind::RenameFolder { folder_id } => {
+                session.rename_folder(&folder_id, &value).map(|()| {
+                    (
+                        format!("已重命名文件夹：{value}"),
+                        Some(format!("folder:{folder_id}")),
+                    )
+                })
+            }
+            CloudPromptKind::RenameDocument { doc_uuid } => {
+                session.rename_document(&doc_uuid, &value).map(|()| {
+                    (
+                        format!("已重命名云文档：{value}"),
+                        Some(format!("doc:{doc_uuid}")),
+                    )
+                })
+            }
+        };
+        match result {
+            Ok((notice, expand_key)) => {
+                if let Some(key) = expand_key
+                    && !key.starts_with("doc:")
+                {
+                    self.cloud_expanded.insert(key);
+                }
+                self.cloud_prompt.open = false;
+                self.cloud_prompt.kind = None;
+                self.cloud_prompt.value.clear();
+                self.cloud_prompt.error.clear();
+                self.cloud_prompt.marked = None;
+                self.cloud_notice = notice;
+            }
+            Err(error) => self.cloud_prompt.error = error,
+        }
+        cx.notify();
+    }
+
+    /// 打开云文档：优先打开已绑定副本；没有副本时先拉取到 `云空间/` 再打开。
+    fn open_cloud_document(&mut self, doc_uuid: &str, cx: &mut Context<Self>) {
+        let existing = self.cloud_session.as_ref().and_then(|session| {
+            session
+                .state()
+                .documents
+                .iter()
+                .find(|row| row.doc_uuid == doc_uuid)
+                .and_then(|row| row.local_path.clone())
+        });
+        if let Some(path) = existing {
+            self.cloud_notice = "已打开云文档本地副本".to_owned();
+            // 云文档只打开编辑器，不联动本地资源管理器的工作区根与展开态。
+            self.open_path_without_tree_sync(PathBuf::from(path), cx);
+            return;
+        }
+        let result = self
+            .cloud_session
+            .as_mut()
+            .map(|session| session.materialize_document(doc_uuid));
+        match result {
+            Some(Ok(row)) => {
+                if let Some(path) = row.local_path {
+                    self.cloud_notice = "已拉取云文档到本地".to_owned();
+                    self.open_path_without_tree_sync(PathBuf::from(path), cx);
+                } else {
+                    self.cloud_notice = "拉取云文档失败：未生成本地路径".to_owned();
+                    cx.notify();
+                }
+            }
+            Some(Err(error)) => {
+                self.cloud_notice = format!("打开云文档失败：{error}");
+                cx.notify();
+            }
+            None => {
+                self.cloud_notice = "云空间未登录，请先登录".to_owned();
+                cx.notify();
+            }
+        }
+    }
+
+    /// 拉取指定云文档最新正文；没有本地副本时先落到工作区。
+    fn pull_cloud_document(&mut self, doc_uuid: &str, cx: &mut Context<Self>) {
+        let existing = self.cloud_session.as_ref().and_then(|session| {
+            session
+                .state()
+                .documents
+                .iter()
+                .find(|row| row.doc_uuid == doc_uuid)
+                .and_then(|row| row.local_path.clone())
+        });
+        let result = match existing {
+            Some(path) => self
+                .cloud_session
+                .as_mut()
+                .map(|session| session.pull(doc_uuid, Path::new(&path))),
+            None => self
+                .cloud_session
+                .as_mut()
+                .map(|session| session.materialize_document(doc_uuid).map(|_| true)),
+        };
+        self.cloud_notice = match result {
+            Some(Ok(true)) => "已拉取云端最新正文".to_owned(),
+            Some(Ok(false)) => "本地已是最新正文".to_owned(),
+            Some(Err(error)) => format!("拉取云文档失败：{error}"),
+            None => "云空间未登录，请先登录".to_owned(),
+        };
+        cx.notify();
+    }
+
+    /// 创建一次性文档分享；明文 token 只放进弹窗状态，不写日志/设置。
+    fn create_cloud_share(&mut self, doc_uuid: &str, cx: &mut Context<Self>) {
+        let result = self
+            .cloud_session
+            .as_ref()
+            .map(|session| session.create_share(doc_uuid));
+        match result {
+            Some(Ok(info)) => {
+                self.cloud_notice = "已创建分享链接（仅显示一次）".to_owned();
+                self.cloud_share = Some(info);
+            }
+            Some(Err(error)) => self.cloud_notice = format!("创建分享链接失败：{error}"),
+            None => self.cloud_notice = "云空间未登录，请先登录".to_owned(),
+        }
+        cx.notify();
+    }
+
+    /// 由实例地址与一次性 token 拼出分享 URL；不在任何持久化位置落盘。
+    fn cloud_share_url(&self, token: &str) -> String {
+        let base = self.settings.cloud_server_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            token.to_owned()
+        } else {
+            format!("{base}/s/{token}")
+        }
+    }
+
+    /// 确认删除云文件夹/文档；本地文件一律保留。
+    fn confirm_cloud_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.cloud_delete_confirm.take() else {
+            return;
+        };
+        let result = match (&target, self.cloud_session.as_mut()) {
+            (CloudTreeTarget::Space { space_id }, Some(session)) => session
+                .delete_space(space_id)
+                .map(|()| "已删除知识库"),
+            (CloudTreeTarget::Folder { folder_id, .. }, Some(session)) => {
+                session.delete_folder(folder_id).map(|()| "已删除云文件夹")
+            }
+            (CloudTreeTarget::Document { doc_uuid, .. }, Some(session)) => session
+                .delete_document(doc_uuid)
+                .map(|()| "已删除云文档（本地文件保留）"),
+            (_, None) => Err("云空间未登录，请先登录".to_owned()),
+        };
+        if let Some(key) = target.expand_key() {
+            self.cloud_expanded.remove(&key);
+        }
+        self.cloud_notice = match result {
+            Ok(notice) => notice.to_owned(),
+            Err(error) => format!("删除失败：{error}"),
+        };
+        cx.notify();
+    }
+
+    /// 刷新云空间用量与回收站摘要（只读，不改任何文档或绑定）。
+    fn refresh_cloud_summary(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.cloud_session.as_ref() else {
+            self.cloud_trash_rows.clear();
+            self.cloud_usage.clear();
+            cx.notify();
+            return;
+        };
+        match session.trash_entries() {
+            Ok(rows) => self.cloud_trash_rows = rows,
+            Err(error) => {
+                self.cloud_trash_rows.clear();
+                self.cloud_notice = format!("读取回收站失败：{error}");
+            }
+        }
+        match session.usage_report() {
+            Ok(report) => {
+                let spaces = u64::try_from(session.state().spaces.len()).unwrap_or(report.spaces);
+                let documents = u64::try_from(session.state().documents.len())
+                    .unwrap_or(report.documents);
+                let trash_entries = u64::try_from(self.cloud_trash_rows.len())
+                    .unwrap_or(report.trash_entries);
+                let shares = session.visible_share_count().unwrap_or(report.shares);
+                self.cloud_usage = CloudSession::format_usage_report(
+                    spaces,
+                    documents,
+                    report.assets_bytes,
+                    shares,
+                    report.revisions,
+                    trash_entries,
+                );
+            }
+            Err(error) => {
+                self.cloud_usage.clear();
+                self.cloud_notice = format!("读取用量失败：{error}");
+            }
+        }
+        cx.notify();
+    }
+
+    /// 刷新云空间元数据后再更新用量与回收站摘要。
+    ///
+    /// 刷新失败只写状态栏提示，不关闭会话、不影响本地编辑。
+    fn refresh_cloud_all(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.cloud_session.as_mut() else {
+            self.cloud_trash_rows.clear();
+            self.cloud_usage.clear();
+            cx.notify();
+            return;
+        };
+        if let Err(error) = session.refresh() {
+            self.cloud_notice = format!("刷新云空间失败：{error}");
+        }
+        self.refresh_cloud_summary(cx);
+    }
+
+    /// 切换左侧栏视图；云模式进入时刷新一次元数据与用量。
+    fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
+        if cloud_gate(
+            &self.settings.cloud_server_url,
+            self.cloud_session.is_some(),
+        ) == CloudGate::LocalOnly
+        {
+            self.sidebar_mode = SidebarMode::Resources;
+            cx.notify();
+            return;
+        }
+        if self.sidebar_mode == mode {
+            return;
+        }
+        self.sidebar_mode = mode;
+        if mode == SidebarMode::Cloud {
+            self.refresh_cloud_all(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// 展开/收起回收站分区；展开时顺带拉取最新摘要。
+    fn toggle_cloud_trash(&mut self, cx: &mut Context<Self>) {
+        self.cloud_trash_open = !self.cloud_trash_open;
+        if self.cloud_trash_open {
+            self.refresh_cloud_summary(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// 从回收站恢复一个实体；成功后刷新树、回收站与用量。
+    fn restore_cloud_trash(&mut self, trash_id: &str, cx: &mut Context<Self>) {
+        let result = self
+            .cloud_session
+            .as_ref()
+            .map(|session| session.restore_trash(trash_id));
+        match result {
+            Some(Ok(())) => {
+                self.cloud_notice = "已从回收站恢复".to_owned();
+                self.refresh_cloud_all(cx);
+            }
+            Some(Err(error)) => {
+                self.cloud_notice = format!("恢复回收站条目失败：{error}");
+                cx.notify();
+            }
+            None => {
+                self.cloud_notice = "云空间未登录，请先登录".to_owned();
+                cx.notify();
+            }
+        }
+    }
+
+    /// 打开当前文档的历史面板；未绑定云文档时只给状态栏提示。
+    fn open_cloud_history(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            self.cloud_notice = "当前文档尚未绑定云文档".to_owned();
+            cx.notify();
+            return;
+        };
+        let Some(session) = self.cloud_session.as_ref() else {
+            self.cloud_notice = "云空间未登录，请先登录".to_owned();
+            cx.notify();
+            return;
+        };
+        let Some(uuid) = cloud_uuid_for_path(session, Some(&path)) else {
+            self.cloud_notice = "当前文档尚未绑定云文档".to_owned();
+            cx.notify();
+            return;
+        };
+        let title = self.header_text();
+        match session.revisions(&uuid) {
+            Ok(rows) => {
+                self.cloud_history = CloudHistoryState {
+                    open: true,
+                    doc_uuid: uuid,
+                    title,
+                    selected: (!rows.is_empty()).then_some(0),
+                    rows,
+                    confirm: false,
+                    error: String::new(),
+                };
+            }
+            Err(error) => {
+                self.cloud_notice = format!("读取文档历史失败：{error}");
+            }
+        }
+        cx.notify();
+    }
+
+    /// 关闭历史面板（不执行任何回滚）。
+    fn close_cloud_history(&mut self, cx: &mut Context<Self>) {
+        self.cloud_history = CloudHistoryState::default();
+        cx.notify();
+    }
+
+    /// 选中一个历史快照；切换选中会退出二次确认。
+    fn select_cloud_history(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.cloud_history.rows.len() {
+            self.cloud_history.selected = Some(index);
+            self.cloud_history.confirm = false;
+            cx.notify();
+        }
+    }
+
+    /// 进入回滚二次确认阶段。
+    fn begin_cloud_history_restore(&mut self, cx: &mut Context<Self>) {
+        if self.cloud_history.selected.is_some() {
+            self.cloud_history.confirm = true;
+            cx.notify();
+        }
+    }
+
+    /// 取消回滚二次确认。
+    fn cancel_cloud_history_restore(&mut self, cx: &mut Context<Self>) {
+        self.cloud_history.confirm = false;
+        cx.notify();
+    }
+
+    /// 回滚到选中的历史快照。
+    ///
+    /// 回滚是服务端生成新版本的语义，不直接覆盖本地文件；只有本地干净、
+    /// 没有外部冲突时才自动拉取并重载，避免静默抹掉用户未保存的改动。
+    fn restore_cloud_history(&mut self, cx: &mut Context<Self>) {
+        if !self.cloud_history.confirm {
+            return;
+        }
+        let Some(index) = self.cloud_history.selected else {
+            return;
+        };
+        let Some(row) = self.cloud_history.rows.get(index).cloned() else {
+            return;
+        };
+        let doc_uuid = self.cloud_history.doc_uuid.clone();
+        let result = self
+            .cloud_session
+            .as_ref()
+            .map(|session| session.restore_revision(&doc_uuid, &row.revision_id));
+        match result {
+            Some(Ok(())) => {
+                self.cloud_history = CloudHistoryState::default();
+                if let Some(session) = self.cloud_session.as_mut() {
+                    let _ = session.refresh();
+                }
+                let blocked = self.is_dirty()
+                    || self.read_failed
+                    || should_block_save(self.external_change.as_ref());
+                if blocked {
+                    self.cloud_notice =
+                        "已回滚云端版本；本地有未保存改动，未自动拉取。".to_owned();
+                    self.refresh_cloud_summary(cx);
+                    return;
+                }
+                let Some(path) = self.path.clone() else {
+                    self.cloud_notice = "已回滚云端版本".to_owned();
+                    cx.notify();
+                    return;
+                };
+                let pull = self
+                    .cloud_session
+                    .as_mut()
+                    .map(|session| session.pull(&doc_uuid, &path));
+                let pulled = pull.as_ref().is_some_and(|result| matches!(result, Ok(true)));
+                self.cloud_notice = match pull {
+                    Some(Ok(true)) => "已回滚并拉取云端历史版本".to_owned(),
+                    Some(Ok(false)) => "已回滚云端版本".to_owned(),
+                    Some(Err(error)) => format!("已回滚云端版本，但拉取失败：{error}"),
+                    None => "云空间未登录，请先登录".to_owned(),
+                };
+                if pulled && let Ok(text) = std::fs::read_to_string(&path) {
+                    self.reload_watch_tab(WatchTarget::Active, &path, &text);
+                }
+                self.cloud_remote_update = None;
+                self.refresh_cloud_summary(cx);
+            }
+            Some(Err(error)) => {
+                self.cloud_history.error = format!("回滚失败：{error}");
+                cx.notify();
+            }
+            None => {
+                self.cloud_history.error = "云空间未登录，请先登录".to_owned();
+                cx.notify();
+            }
+        }
+    }
+
+    /// 每 60 秒执行一次的自动检查：刷新元数据并探测当前文档远端是否变化。
+    ///
+    /// 返回 `false` 表示会话已不存在，轮询任务应结束；`true` 表示继续。
+    /// 本地脏、读取失败或外部冲突时不做探测展示，杜绝自动拉取覆盖本地改动。
+    fn check_cloud_remote_change(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.cloud_session.is_none() {
+            return false;
+        }
+        let path = self.path.clone();
+        let uuid = {
+            let Some(session) = self.cloud_session.as_mut() else {
+                return false;
+            };
+            // 元数据刷新失败静默处理，避免离线时每分钟刷一次状态栏。
+            let _ = session.refresh();
+            path.as_deref()
+                .and_then(|path| cloud_uuid_for_path(session, Some(path)))
+        };
+        let Some((path, uuid)) = path.zip(uuid) else {
+            if self.cloud_remote_update.take().is_some() {
+                cx.notify();
+            }
+            return true;
+        };
+        if self.is_dirty() || self.read_failed || should_block_save(self.external_change.as_ref()) {
+            if self.cloud_remote_update.take().is_some() {
+                cx.notify();
+            }
+            return true;
+        }
+        let result = {
+            let Some(session) = self.cloud_session.as_ref() else {
+                return false;
+            };
+            let title = session
+                .state()
+                .documents
+                .iter()
+                .find(|doc| doc.doc_uuid == uuid)
+                .map_or_else(String::new, |doc| doc.title.clone());
+            session.remote_changed(&uuid).map(|changed| (changed, title))
+        };
+        match result {
+            Ok((true, title)) => {
+                let update = CloudRemoteUpdate {
+                    doc_uuid: uuid,
+                    path,
+                    title,
+                };
+                let changed = self.cloud_remote_update.as_ref() != Some(&update);
+                self.cloud_remote_update = Some(update);
+                if changed {
+                    cx.notify();
+                }
+            }
+            Ok((false, _)) => {
+                if self.cloud_remote_update.take().is_some() {
+                    cx.notify();
+                }
+            }
+            Err(error) => {
+                eprintln!("云端更新检查失败：{error}");
+            }
+        }
+        true
+    }
+
+    /// 用户点击横幅后拉取远端更新；再次确认本地干净后才写盘并重载。
+    fn pull_remote_update(&mut self, cx: &mut Context<Self>) {
+        let Some(update) = self.cloud_remote_update.clone() else {
+            return;
+        };
+        if self.path.as_deref() != Some(update.path.as_path()) {
+            self.cloud_notice = "请先切换回该云文档再拉取".to_owned();
+            cx.notify();
+            return;
+        }
+        if self.is_dirty() || self.read_failed || should_block_save(self.external_change.as_ref()) {
+            self.cloud_notice = "本地有未保存改动或外部冲突，已取消拉取".to_owned();
+            cx.notify();
+            return;
+        }
+        let result = self
+            .cloud_session
+            .as_mut()
+            .map(|session| session.pull(&update.doc_uuid, &update.path));
+        match result {
+            Some(Ok(true)) => {
+                self.cloud_remote_update = None;
+                if let Ok(text) = std::fs::read_to_string(&update.path) {
+                    self.reload_watch_tab(WatchTarget::Active, &update.path, &text);
+                }
+                self.cloud_notice = "已拉取云端最新正文".to_owned();
+            }
+            Some(Ok(false)) => {
+                self.cloud_remote_update = None;
+                self.cloud_notice = "本地已是最新正文".to_owned();
+            }
+            Some(Err(error)) => {
+                self.cloud_notice = format!("拉取失败：{error}");
+            }
+            None => {
+                self.cloud_remote_update = None;
+                self.cloud_notice = "云空间未登录，请先登录".to_owned();
+            }
+        }
+        cx.notify();
+    }
+
+    /// 忽略本次远端更新提示（下次轮询若仍有变化会再次出现）。
+    fn dismiss_remote_update(&mut self, cx: &mut Context<Self>) {
+        self.cloud_remote_update = None;
+        cx.notify();
+    }
+
+    /// 启动 60 秒云空间自动检查任务；无会话时不启动，退出登录后任务自行结束。
+    fn start_cloud_auto_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.cloud_session.is_none() {
+            self._cloud_auto_refresh_task = Task::ready(());
+            return;
+        }
+        self._cloud_auto_refresh_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                let keep = this.update(cx, |view, cx| view.check_cloud_remote_change(cx));
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        });
     }
 
     fn begin_dialog(&mut self, cx: &mut Context<Self>) {
@@ -3985,6 +5304,7 @@ impl DocView {
             c.marked = None;
             c.caret = snapped;
             cx.notify();
+            self.schedule_cloud_auto_save(cx);
         }
     }
 
@@ -3996,6 +5316,7 @@ impl DocView {
             c.marked = None;
         }
         cx.notify();
+        self.schedule_cloud_auto_save(cx);
     }
 
     /// 应用行内格式命令（粗体/斜体/删除线/行内代码）到所有光标。
@@ -4023,6 +5344,7 @@ impl DocView {
             }
         }
         cx.notify();
+        self.schedule_cloud_auto_save(cx);
     }
 
     /// 应用块级样式命令（标题/列表/引用/段落）到所有光标。
@@ -4078,6 +5400,7 @@ impl DocView {
             }
         }
         cx.notify();
+        self.schedule_cloud_auto_save(cx);
     }
 
     /// 表格结构编辑（增删行列），作用于主光标。
@@ -4163,6 +5486,7 @@ impl DocView {
         }
         if any_deleted {
             cx.notify();
+            self.schedule_cloud_auto_save(cx);
         }
         any_deleted
     }
@@ -4244,6 +5568,7 @@ impl DocView {
         }
         if any_deleted {
             cx.notify();
+            self.schedule_cloud_auto_save(cx);
         }
         any_deleted
     }
@@ -4299,6 +5624,7 @@ impl DocView {
             }
         }
         cx.notify();
+        self.schedule_cloud_auto_save(cx);
     }
 
     /// 表格单元格内 `Shift+Enter`：插入零宽 HTML `<br>` 强制换行。
@@ -4456,7 +5782,13 @@ impl DocView {
     /// Tab/Shift+Tab 动作入口：查找条/命令面板/重命名打开时沿用各自语义，
     /// 否则在正文里缩进/反缩进（见 `insert_tab` / `outdent`）。
     fn handle_tab_action(&mut self, outdent: bool, cx: &mut Context<Self>) {
-        if self.renaming.is_some() || self.cmd_palette.open {
+        if self.renaming.is_some() || self.cmd_palette.open || self.workspace_search.open {
+            return;
+        }
+        if self.cloud_login_dialog.open {
+            self.cloud_login_dialog.focus_password = !self.cloud_login_dialog.focus_password;
+            self.cloud_login_dialog.error.clear();
+            cx.notify();
             return;
         }
         if self.find.open {
@@ -4608,6 +5940,7 @@ impl DocView {
             }
         }
         cx.notify();
+        self.schedule_cloud_auto_save(cx);
     }
 
     /// 复制：把所有光标选中的文本（按文档顺序、以换行拼接）写入系统剪贴板。
@@ -4661,6 +5994,7 @@ impl DocView {
         }
         if changed {
             cx.notify();
+            self.schedule_cloud_auto_save(cx);
         }
         changed
     }
@@ -4712,6 +6046,7 @@ impl DocView {
             }
         }
         cx.notify();
+        self.schedule_cloud_auto_save(cx);
     }
 
     // ==================== 查找/替换（Cmd+F）====================
@@ -4840,6 +6175,7 @@ impl DocView {
             }
         }
         cx.notify();
+        self.schedule_cloud_auto_save(cx);
     }
 
     /// 替换**全部**匹配（单次全文 `Edit::Replace`，作为一条撤销记录）。
@@ -4857,53 +6193,41 @@ impl DocView {
             self.recompute_matches();
         }
         cx.notify();
+        self.schedule_cloud_auto_save(cx);
     }
 
     // ==================== 全工作区搜索（Cmd+Shift+F，D40）====================
 
     /// 展开全工作区搜索面板；同时收起命令面板/文档内查找，避免多层浮层抢键盘。
-    fn open_workspace_search(&mut self, cx: &mut Context<Self>) {
+    fn open_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cmd_palette.open = false;
         self.find.open = false;
+        self.cloud_login_dialog.open = false;
         self.workspace_search.open = true;
         self.workspace_search.selected = 0;
-        self.recompute_workspace_hits();
+        self.workspace_search.marked = None;
+        self.recompute_workspace_hits(cx);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
     /// 收起全工作区搜索面板（保留查询与结果，便于再次展开）。
     fn close_workspace_search(&mut self, cx: &mut Context<Self>) {
         self.workspace_search.open = false;
+        self.workspace_search.marked = None;
         cx.notify();
     }
 
-    /// 按当前查询重扫工作区；结果上限 `MAX_WORKSPACE_HITS`，超出标记截断。
-    ///
-    /// 遍历与读取都走本地文件系统（工作区 MVP 只有 `FileSystemProvider`），
-    /// 非 UTF-8/读取失败的文件计入 `skipped` 后跳过，不影响其它文件。
-    fn recompute_workspace_hits(&mut self) {
+    /// 同步扫描工作区 Markdown 文件并返回命中结果（供后台线程调用）。
+    fn compute_workspace_hits_sync(
+        root: PathBuf,
+        rels: Vec<String>,
+        query: String,
+        case_sensitive: bool,
+    ) -> (Vec<WorkspaceHit>, usize, usize, bool) {
         /// 单次搜索最多保留的命中数，避免超大型工作区把 UI 卡死。
         const MAX_WORKSPACE_HITS: usize = 500;
 
-        let query = self.workspace_search.query.clone();
-        let cs = self.workspace_search.case_sensitive;
-        self.workspace_search.hits.clear();
-        self.workspace_search.file_count = 0;
-        self.workspace_search.skipped = 0;
-        self.workspace_search.truncated = false;
-        if query.is_empty() {
-            self.workspace_search.selected = 0;
-            return;
-        }
-        let Some(ws) = self.workspace.as_ref() else {
-            self.workspace_search.selected = 0;
-            return;
-        };
-        let root = ws.store().root().to_path_buf();
-        let mut rels = Vec::new();
-        collect_markdown_paths(ws, &DocPath::root(), &mut rels);
-
-        // 先在局部变量里累积，最后一次性写回，避免同时借用 `workspace` 与 `workspace_search`。
         let mut hits: Vec<WorkspaceHit> = Vec::new();
         let mut file_count = 0usize;
         let mut skipped = 0usize;
@@ -4919,7 +6243,7 @@ impl DocView {
                 skipped += 1;
                 continue;
             };
-            let file_hits = search_text_lines(&text, &query, cs);
+            let file_hits = search_text_lines(&text, &query, case_sensitive);
             if file_hits.is_empty() {
                 continue;
             }
@@ -4942,13 +6266,62 @@ impl DocView {
                 });
             }
         }
-        self.workspace_search.hits = hits;
-        self.workspace_search.file_count = file_count;
-        self.workspace_search.skipped = skipped;
-        self.workspace_search.truncated = truncated;
-        if self.workspace_search.selected >= self.workspace_search.hits.len() {
+        (hits, file_count, skipped, truncated)
+    }
+
+    /// 防抖重扫工作区：输入变化后短暂等待，再在后台线程扫描，避免阻塞 UI。
+    fn recompute_workspace_hits(&mut self, cx: &mut Context<Self>) {
+        self.workspace_search_seq = self.workspace_search_seq.wrapping_add(1);
+        let seq = self.workspace_search_seq;
+        let query = self.workspace_search.query.clone();
+        let cs = self.workspace_search.case_sensitive;
+
+        if query.is_empty() {
+            self.workspace_search.hits.clear();
+            self.workspace_search.file_count = 0;
+            self.workspace_search.skipped = 0;
+            self.workspace_search.truncated = false;
             self.workspace_search.selected = 0;
+            self._workspace_search_task = Task::ready(());
+            return;
         }
+
+        let Some(ws) = self.workspace.as_ref() else {
+            self.workspace_search.hits.clear();
+            self.workspace_search.file_count = 0;
+            self.workspace_search.skipped = 0;
+            self.workspace_search.truncated = false;
+            self.workspace_search.selected = 0;
+            self._workspace_search_task = Task::ready(());
+            return;
+        };
+
+        let root = ws.store().root().to_path_buf();
+        let mut rels = Vec::new();
+        collect_markdown_paths(ws, &DocPath::root(), &mut rels);
+
+        self._workspace_search_task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let (hits, file_count, skipped, truncated) = cx
+                .background_executor()
+                .spawn(async move { Self::compute_workspace_hits_sync(root, rels, query, cs) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.workspace_search_seq != seq {
+                    return;
+                }
+                view.workspace_search.hits = hits;
+                view.workspace_search.file_count = file_count;
+                view.workspace_search.skipped = skipped;
+                view.workspace_search.truncated = truncated;
+                if view.workspace_search.selected >= view.workspace_search.hits.len() {
+                    view.workspace_search.selected = 0;
+                }
+                cx.notify();
+            });
+        });
     }
 
     /// 打开第 `idx` 条命中：切到对应标签/文件，选中命中文本并把该行滚到视口顶部。
@@ -5002,6 +6375,7 @@ impl DocView {
             c.anchor = None;
             c.marked = None;
             cx.notify();
+            self.schedule_cloud_auto_save(cx);
         }
     }
 
@@ -5082,6 +6456,242 @@ impl DocView {
             u_acc += ch.len_utf16();
         }
         Some((lo_byte, hi_byte))
+    }
+
+    /// 当前是否有浮层文本输入框激活（IME 应路由到浮层，而非正文）。
+    fn has_active_overlay_input(&self) -> bool {
+        self.cloud_login_dialog.open
+            || self.cloud_prompt.open
+            || self.workspace_search.open
+            || self.cmd_palette.open
+            || self.find.open
+    }
+
+    /// 对当前激活的浮层输入框执行 IME 文本替换；返回是否已消费。
+    fn overlay_ime_replace(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        new_marked: Option<Range<usize>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.cloud_login_dialog.open {
+            let focus_password = self.cloud_login_dialog.focus_password;
+            let field = if focus_password {
+                &mut self.cloud_login_dialog.password
+            } else {
+                &mut self.cloud_login_dialog.username
+            };
+            let marked = &mut self.cloud_login_dialog.marked;
+            Self::replace_in_plain_input(field, marked, range_utf16, text, new_marked);
+            self.cloud_login_dialog.error.clear();
+            cx.notify();
+            return true;
+        }
+        if self.cloud_prompt.open {
+            let field = &mut self.cloud_prompt.value;
+            let marked = &mut self.cloud_prompt.marked;
+            Self::replace_in_plain_input(field, marked, range_utf16, text, new_marked);
+            self.cloud_prompt.error.clear();
+            cx.notify();
+            return true;
+        }
+        if self.workspace_search.open {
+            let field = &mut self.workspace_search.query;
+            let marked = &mut self.workspace_search.marked;
+            Self::replace_in_plain_input(field, marked, range_utf16, text, new_marked);
+            self.workspace_search.selected = 0;
+            self.recompute_workspace_hits(cx);
+            cx.notify();
+            return true;
+        }
+        if self.cmd_palette.open {
+            let field = &mut self.cmd_palette.query;
+            let marked = &mut self.cmd_palette.marked;
+            Self::replace_in_plain_input(field, marked, range_utf16, text, new_marked);
+            self.cmd_palette.selected = 0;
+            cx.notify();
+            return true;
+        }
+        if self.find.open {
+            let focus_replace = self.find.focus_replace;
+            let field = if focus_replace {
+                &mut self.find.replace
+            } else {
+                &mut self.find.query
+            };
+            // FindState 暂无 IME marked；按无组合处理。
+            let mut marked = None;
+            Self::replace_in_plain_input(field, &mut marked, range_utf16, text, None);
+            if !focus_replace {
+                self.recompute_matches();
+            }
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// 纯文本输入框的 UTF-16 替换实现（支持 IME marked 区间）。
+    fn replace_in_plain_input(
+        field: &mut String,
+        marked: &mut Option<Range<usize>>,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        new_marked: Option<Range<usize>>,
+    ) {
+        let (start, end) = if let Some(r) = range_utf16 {
+            let s = utf16_index_to_byte(field, r.start);
+            let e = utf16_index_to_byte(field, r.end);
+            if s <= e { (s, e) } else { (e, s) }
+        } else if let Some(m) = marked.clone() {
+            (m.start.min(field.len()), m.end.min(field.len()))
+        } else {
+            let end = field.len();
+            (end, end)
+        };
+        let start = start.min(field.len());
+        let end = end.min(field.len()).max(start);
+        field.replace_range(start..end, text);
+        *marked = new_marked.map(|r| {
+            let ms = start + utf16_index_to_byte(text, r.start);
+            let me = start + utf16_index_to_byte(text, r.end);
+            ms.min(field.len())..me.min(field.len())
+        });
+    }
+
+    /// 返回当前浮层输入框的 IME marked 范围（UTF-16）。
+    fn overlay_marked_text_range(&self) -> Option<Range<usize>> {
+        if self.cloud_login_dialog.open {
+            let text = if self.cloud_login_dialog.focus_password {
+                &self.cloud_login_dialog.password
+            } else {
+                &self.cloud_login_dialog.username
+            };
+            let m = self.cloud_login_dialog.marked.clone()?;
+            return Some(byte_to_utf16_index(text, m.start)..byte_to_utf16_index(text, m.end));
+        }
+        if self.cloud_prompt.open {
+            let m = self.cloud_prompt.marked.clone()?;
+            return Some(
+                byte_to_utf16_index(&self.cloud_prompt.value, m.start)
+                    ..byte_to_utf16_index(&self.cloud_prompt.value, m.end),
+            );
+        }
+        if self.workspace_search.open {
+            let m = self.workspace_search.marked.clone()?;
+            return Some(
+                byte_to_utf16_index(&self.workspace_search.query, m.start)
+                    ..byte_to_utf16_index(&self.workspace_search.query, m.end),
+            );
+        }
+        if self.cmd_palette.open {
+            let m = self.cmd_palette.marked.clone()?;
+            return Some(
+                byte_to_utf16_index(&self.cmd_palette.query, m.start)
+                    ..byte_to_utf16_index(&self.cmd_palette.query, m.end),
+            );
+        }
+        None
+    }
+
+    /// 取消当前浮层输入框的 IME 组合。
+    fn overlay_unmark_text(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.cloud_login_dialog.open {
+            if let Some(marked) = self.cloud_login_dialog.marked.take() {
+                let field = if self.cloud_login_dialog.focus_password {
+                    &mut self.cloud_login_dialog.password
+                } else {
+                    &mut self.cloud_login_dialog.username
+                };
+                if marked.start <= marked.end && marked.end <= field.len() {
+                    field.replace_range(marked, "");
+                }
+                cx.notify();
+            }
+            return true;
+        }
+        if self.cloud_prompt.open {
+            if let Some(marked) = self.cloud_prompt.marked.take() {
+                if marked.start <= marked.end && marked.end <= self.cloud_prompt.value.len() {
+                    self.cloud_prompt.value.replace_range(marked, "");
+                }
+                cx.notify();
+            }
+            return true;
+        }
+        if self.workspace_search.open {
+            if let Some(marked) = self.workspace_search.marked.take() {
+                if marked.end <= self.workspace_search.query.len() {
+                    self.workspace_search.query.replace_range(marked, "");
+                    self.recompute_workspace_hits(cx);
+                }
+                cx.notify();
+            }
+            return true;
+        }
+        if self.cmd_palette.open {
+            if let Some(marked) = self.cmd_palette.marked.take() {
+                if marked.end <= self.cmd_palette.query.len() {
+                    self.cmd_palette.query.replace_range(marked, "");
+                }
+                cx.notify();
+            }
+            return true;
+        }
+        if self.find.open {
+            return true;
+        }
+        false
+    }
+
+    /// 返回当前浮层输入框选区（UTF-16）；无选区时光标在末尾。
+    fn overlay_selected_text_range(&self) -> Option<UTF16Selection> {
+        let (text, marked) = if self.cloud_login_dialog.open {
+            let text = if self.cloud_login_dialog.focus_password {
+                &self.cloud_login_dialog.password
+            } else {
+                &self.cloud_login_dialog.username
+            };
+            (text.as_str(), &self.cloud_login_dialog.marked)
+        } else if self.cloud_prompt.open {
+            (self.cloud_prompt.value.as_str(), &self.cloud_prompt.marked)
+        } else if self.workspace_search.open {
+            (
+                self.workspace_search.query.as_str(),
+                &self.workspace_search.marked,
+            )
+        } else if self.cmd_palette.open {
+            (self.cmd_palette.query.as_str(), &self.cmd_palette.marked)
+        } else if self.find.open {
+            let text = if self.find.focus_replace {
+                self.find.replace.as_str()
+            } else {
+                self.find.query.as_str()
+            };
+            return Some(UTF16Selection {
+                range: {
+                    let end = byte_to_utf16_index(text, text.len());
+                    end..end
+                },
+                reversed: false,
+            });
+        } else {
+            return None;
+        };
+        if let Some(m) = marked.clone() {
+            let s = byte_to_utf16_index(text, m.start);
+            let e = byte_to_utf16_index(text, m.end);
+            return Some(UTF16Selection {
+                range: s..e,
+                reversed: false,
+            });
+        }
+        let end = byte_to_utf16_index(text, text.len());
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
     }
 
     /// 命中独占行媒体：返回 `(key, seek 比例)`；点进度条时带比例，其余为播放/暂停。
@@ -5658,23 +7268,13 @@ impl DocView {
         {
             return commands;
         }
-        commands.push(mk("云空间：登录（用户名 密码）", "", CloudLogin));
         if self.cloud_session.is_some() {
             commands.extend([
                 mk("云空间：退出登录", "", CloudLogout),
-                mk("云空间：刷新", "", CloudRefresh),
-                mk("云空间：拉取当前文档", "", CloudPull),
-                mk("云空间：推送当前文档", "", CloudPush),
-                mk("云空间：绑定当前文档（导入本地）", "", CloudBindImport),
-                mk("云空间：采用云端覆盖本地", "", CloudBindAdopt),
-                mk("云空间：保留云端副本", "", CloudBindCopy),
-                mk("云空间：搜索（输入标题词）", "", CloudSearch),
-                mk("云空间：历史", "", CloudHistory),
-                mk("云空间：回收站", "", CloudTrash),
-                mk("云空间：回滚历史（输入快照 ID）", "", CloudRestoreRevision),
-                mk("云空间：恢复回收站（输入条目 ID）", "", CloudRestoreTrash),
                 mk("云空间：用量", "", CloudUsage),
             ]);
+        } else {
+            commands.push(mk("云空间：登录…", "", CloudLogin));
         }
         commands
     }
@@ -5691,16 +7291,22 @@ impl DocView {
     }
 
     /// 打开命令面板（清空查询、选中置首）。
-    fn open_palette(&mut self, cx: &mut Context<Self>) {
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace_search.open = false;
+        self.find.open = false;
+        self.cloud_login_dialog.open = false;
         self.cmd_palette.open = true;
         self.cmd_palette.query.clear();
         self.cmd_palette.selected = 0;
+        self.cmd_palette.marked = None;
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
     /// 关闭命令面板。
     fn close_palette(&mut self, cx: &mut Context<Self>) {
         self.cmd_palette.open = false;
+        self.cmd_palette.marked = None;
         cx.notify();
     }
 
@@ -5727,7 +7333,7 @@ impl DocView {
             ExportDocx => self.export_document(ExportFormat::Docx, window, cx),
             ExportEpub => self.export_document(ExportFormat::Epub, window, cx),
             Find => self.open_find(cx),
-            WorkspaceSearch => self.open_workspace_search(cx),
+            WorkspaceSearch => self.open_workspace_search(window, cx),
             ToggleTree => {
                 self.tree_open = !self.tree_open;
                 cx.notify();
@@ -5748,158 +7354,69 @@ impl DocView {
             MonoFontSizeUp => self.adjust_mono_font_size(FONT_STEP, cx),
             MonoFontSizeDown => self.adjust_mono_font_size(-FONT_STEP, cx),
             ResetAppearance => self.reset_appearance(window, cx),
-            CloudLogin | CloudLogout | CloudRefresh | CloudPull | CloudPush | CloudBindImport
-            | CloudBindAdopt | CloudBindCopy | CloudSearch | CloudHistory | CloudTrash
-            | CloudRestoreRevision | CloudRestoreTrash | CloudUsage => {
-                self.run_cloud_command(action, cx)
-            }
+            CloudLogin | CloudLogout | CloudUsage => self.run_cloud_command(action, window, cx),
         }
     }
 
     /// 执行云空间命令；所有失败都写进状态栏的中文提示，绝不打断本地编辑。
-    fn run_cloud_command(&mut self, action: PaletteAction, cx: &mut Context<Self>) {
-        use PaletteAction::*;
-        let query = self.cmd_palette.query.trim().to_owned();
+    ///
+    /// 命令面板只保留登录、退出登录与用量；拉取/推送/历史/回收站各有专门的
+    /// 侧栏或文档入口，避免在命令面板里用文本参数触发危险写操作。
+    fn run_cloud_command(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
-            CloudLogin => {
-                // 面板查询形如「云空间：登录 alice password-123」，必须恰好两段凭据。
-                let Some((username, password)) = parse_cloud_credentials(&query) else {
-                    self.cloud_notice = "登录格式：云空间：登录 用户名 密码".to_owned();
-                    return;
-                };
-                let client = HttpClient::new(self.settings.cloud_server_url.clone());
-                match client.login(&LoginRequest {
-                    username: username.to_owned(),
-                    password: password.to_owned(),
-                }) {
-                    Ok(issued) => {
-                        let store = CloudTokenStore::new("icu.bughub.app.mazha");
-                        if let Err(error) = store.save(&issued.token) {
-                            self.cloud_notice = format!("保存云令牌失败：{error}");
-                            return;
-                        }
-                        let authed = HttpClient::new(self.settings.cloud_server_url.clone())
-                            .with_token(issued.token);
-                        let root = std::env::current_dir()
-                            .unwrap_or_default()
-                            .join(".mazha-cloud");
-                        match CloudSession::new(Box::new(authed), &root, username) {
-                            Ok(mut session) => {
-                                self.cloud_notice = match session.refresh() {
-                                    Ok(()) => "云空间已登录并同步完成".to_owned(),
-                                    Err(error) => format!("云空间已登录，刷新失败：{error}"),
-                                };
-                                self.cloud_session = Some(session);
-                            }
-                            Err(error) => self.cloud_notice = format!("云会话初始化失败：{error}"),
-                        }
-                    }
-                    Err(error) => self.cloud_notice = format!("登录云空间失败：{error}"),
-                }
+            PaletteAction::CloudLogin => {
+                self.open_cloud_login_dialog(window, cx);
             }
-            CloudLogout => {
+            PaletteAction::CloudLogout => {
+                // 退出前尽力推送已绑定云文档，避免本地改动因清会话而丢失同步机会。
+                let flush_notice = self.flush_cloud_before_logout();
                 self.cloud_session = None;
+                self.sidebar_mode = SidebarMode::Resources;
+                self.cloud_remote_update = None;
+                self.cloud_history = CloudHistoryState::default();
+                self.cloud_trash_rows.clear();
+                self.cloud_usage.clear();
                 let store = CloudTokenStore::new("icu.bughub.app.mazha");
                 self.cloud_notice = match store.clear() {
-                    Ok(()) => "已退出云空间".to_owned(),
-                    Err(error) => format!("退出云空间失败：{error}"),
+                    Ok(()) => flush_notice,
+                    Err(error) => format!("{flush_notice}；清除本地凭据失败：{error}"),
                 };
             }
-            _ => {
-                let Some(session) = self.cloud_session.as_mut() else {
+            PaletteAction::CloudUsage => {
+                let Some(session) = self.cloud_session.as_ref() else {
                     self.cloud_notice = "云空间未登录，请先登录".to_owned();
+                    cx.notify();
                     return;
                 };
-                let path = self.path.clone();
-                let uuid = cloud_uuid_for_path(session, path.as_deref());
-                let last_arg = || {
-                    query
-                        .split_whitespace()
-                        .next_back()
-                        .unwrap_or("")
-                        .to_owned()
-                };
-                self.cloud_notice = match action {
-                    CloudRefresh => match session.refresh() {
-                        Ok(()) => "云空间已刷新".to_owned(),
-                        Err(error) => format!("刷新云空间失败：{error}"),
-                    },
-                    CloudPull => match (path.as_deref(), uuid.as_deref()) {
-                        (Some(path), Some(uuid)) => match session.pull(uuid, path) {
-                            Ok(true) => "已拉取云端最新正文".to_owned(),
-                            Ok(false) => "本地已是最新正文".to_owned(),
-                            Err(error) => format!("拉取失败：{error}"),
-                        },
-                        _ => "当前文档尚未绑定云文档".to_owned(),
-                    },
-                    CloudPush => match (path.as_deref(), uuid.as_deref()) {
-                        (Some(path), Some(uuid)) => match session.push(uuid, path) {
-                            Ok(()) => "已推送本地正文到云端".to_owned(),
-                            Err(error) => format!("推送失败（本地数据未丢）：{error}"),
-                        },
-                        _ => "当前文档尚未绑定云文档".to_owned(),
-                    },
-                    CloudBindImport | CloudBindAdopt | CloudBindCopy => {
-                        match (path.as_deref(), last_arg()) {
-                            (Some(path), uuid) if !uuid.is_empty() => {
-                                let decision = match action {
-                                    CloudBindImport => BindingDecision::ImportLocal,
-                                    CloudBindAdopt => BindingDecision::AdoptCloud,
-                                    _ => BindingDecision::KeepCopy,
-                                };
-                                match session.bind_document(path, &uuid, decision) {
-                                    Ok(row) => format!("已绑定云文档：{}", row.title),
-                                    Err(error) => format!("绑定云文档失败：{error}"),
-                                }
-                            }
-                            _ => "绑定格式：云空间：绑定… doc_uuid".to_owned(),
-                        }
+                self.cloud_notice = match session.usage_report() {
+                    Ok(report) => {
+                        let spaces = u64::try_from(session.state().spaces.len())
+                            .unwrap_or(report.spaces);
+                        let documents = u64::try_from(session.state().documents.len())
+                            .unwrap_or(report.documents);
+                        let trash_entries = u64::try_from(self.cloud_trash_rows.len())
+                            .unwrap_or(report.trash_entries);
+                        let shares = session.visible_share_count().unwrap_or(report.shares);
+                        let text = CloudSession::format_usage_report(
+                            spaces,
+                            documents,
+                            report.assets_bytes,
+                            shares,
+                            report.revisions,
+                            trash_entries,
+                        );
+                        self.cloud_usage.clone_from(&text);
+                        text
                     }
-                    CloudSearch => match session.search(&last_arg()) {
-                        Ok(rows) if rows.is_empty() => "未找到匹配的云文档".to_owned(),
-                        Ok(rows) => format!("找到 {} 篇云文档：{}", rows.len(), rows[0].title),
-                        Err(error) => format!("搜索云文档失败：{error}"),
-                    },
-                    CloudHistory => match uuid.as_deref() {
-                        Some(uuid) => match session.history_lines(uuid) {
-                            Ok(lines) if lines.is_empty() => "暂无历史快照".to_owned(),
-                            Ok(lines) => format!("最新快照：{}", lines[0]),
-                            Err(error) => format!("读取历史失败：{error}"),
-                        },
-                        None => "当前文档尚未绑定云文档".to_owned(),
-                    },
-                    CloudTrash => match session.trash_lines() {
-                        Ok(lines) if lines.is_empty() => "回收站为空".to_owned(),
-                        Ok(lines) => format!("回收站条目：{}", lines[0]),
-                        Err(error) => format!("读取回收站失败：{error}"),
-                    },
-                    CloudRestoreRevision => match (uuid.as_deref(), last_arg()) {
-                        (Some(uuid), revision) if !revision.is_empty() => {
-                            match session.restore_revision(uuid, &revision) {
-                                Ok(()) => "已回滚到指定历史快照".to_owned(),
-                                Err(error) => format!("回滚失败：{error}"),
-                            }
-                        }
-                        _ => "回滚格式：云空间：回滚历史 快照ID（当前文档须已绑定）".to_owned(),
-                    },
-                    CloudRestoreTrash => {
-                        let trash_id = last_arg();
-                        if trash_id.is_empty() {
-                            "恢复格式：云空间：恢复回收站 条目ID".to_owned()
-                        } else {
-                            match session.restore_trash(&trash_id) {
-                                Ok(()) => "已从回收站恢复".to_owned(),
-                                Err(error) => format!("恢复回收站条目失败：{error}"),
-                            }
-                        }
-                    }
-                    CloudUsage => match session.usage_text() {
-                        Ok(text) => text,
-                        Err(error) => format!("读取用量失败：{error}"),
-                    },
-                    _ => String::new(),
+                    Err(error) => format!("读取用量失败：{error}"),
                 };
             }
+            _ => {}
         }
         cx.notify();
     }
@@ -5959,7 +7476,7 @@ impl DocView {
             _ => {}
         }
 
-        if self.dialog_open || self.renaming.is_some() {
+        if self.dialog_open || self.renaming.is_some() || self.cloud_login_dialog.open {
             return;
         }
         if self.cmd_palette.open {
@@ -5996,7 +7513,7 @@ impl DocView {
                 self.selecting = false;
                 cx.notify();
             }
-            MenuCommand::OpenPalette => self.open_palette(cx),
+            MenuCommand::OpenPalette => self.open_palette(window, cx),
             MenuCommand::CycleTheme => self.cycle_theme(window, cx),
             MenuCommand::Quit
             | MenuCommand::Hide
@@ -6184,6 +7701,19 @@ impl DocView {
 
     #[allow(dead_code)]
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.open_path_inner(path, true, cx);
+    }
+
+    /// 打开文件但不把本地工作区根/树展开态切到该文件目录。
+    ///
+    /// 专供云文档本地副本使用：云操作只应影响编辑器，不得驱动资源管理器展开，
+    /// 否则每打开一篇云文档都会把侧栏根切到 `云空间/` 子目录。
+    fn open_path_without_tree_sync(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.open_path_inner(path, false, cx);
+    }
+
+    /// [`DocView::open_path`] 的实现；`sync_tree` 决定是否联动本地工作区根。
+    fn open_path_inner(&mut self, path: PathBuf, sync_tree: bool, cx: &mut Context<Self>) {
         let full = path.canonicalize().unwrap_or_else(|_| path.clone());
         // 已打开过：走统一的切换流程（会先回写当前标签，再装载目标标签）。
         let existing = self.tabs.iter().position(|t| {
@@ -6201,15 +7731,23 @@ impl DocView {
         if let Ok(text) = std::fs::read_to_string(&full) {
             self.tabs.push(Tab::new(text, Some(full.clone())));
             self.activate_tab(self.tabs.len() - 1, cx);
-            if let Some(parent) = full.parent() {
-                if self.workspace.is_none() {
-                    if let Ok(p) = FileSystemProvider::open(parent) {
+            if sync_tree
+                && let Some(parent) = full.parent()
+            {
+                let current_root = self.workspace_root.clone();
+                let inside_current = current_root
+                    .as_ref()
+                    .is_some_and(|root| full.starts_with(root));
+                if !inside_current {
+                    if self.workspace.is_none() {
+                        if let Ok(p) = FileSystemProvider::open(parent) {
+                            self.workspace_root = Some(parent.to_path_buf());
+                            self.workspace = Some(Workspace::new(p));
+                            self.tree_open = true;
+                        }
+                    } else {
                         self.workspace_root = Some(parent.to_path_buf());
-                        self.workspace = Some(Workspace::new(p));
-                        self.tree_open = true;
                     }
-                } else {
-                    self.workspace_root = Some(parent.to_path_buf());
                 }
                 // 根可能变化：旧的监听必须释放，新根只 watch 一次（D92）。
                 self.setup_workspace_watch(cx);
@@ -6224,6 +7762,188 @@ impl DocView {
         self.activate_tab(self.tabs.len() - 1, cx);
     }
 
+    /// 安排云文档自动保存：编辑停止 2 秒后写盘并尽力推送云端。
+    ///
+    /// 只对已绑定云文档生效；Local-only/未绑定/冲突横幅/读取失败时不触发。
+    /// 采用替换旧任务的方式防抖，避免每次按键都写盘。
+    fn schedule_cloud_auto_save(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.cloud_session.as_ref() else {
+            self.cloud_auto_save_task = None;
+            return;
+        };
+        let Some(path) = self.path.clone() else {
+            self.cloud_auto_save_task = None;
+            return;
+        };
+        if cloud_uuid_for_path(session, Some(&path)).is_none() {
+            self.cloud_auto_save_task = None;
+            return;
+        }
+        if self.read_failed || should_block_save(self.external_change.as_ref()) {
+            return;
+        }
+        if !self.is_dirty() {
+            return;
+        }
+        let path_for_task = path;
+        self.cloud_auto_save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(2))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.auto_save_cloud_bound(&path_for_task, cx);
+            });
+        }));
+    }
+
+    /// 自动保存已绑定云文档：仅写盘 + 尽力推送，不弹对话框、不打断冲突处理。
+    fn auto_save_cloud_bound(&mut self, expected_path: &Path, cx: &mut Context<Self>) {
+        // 用户可能已切换到其它文件；只保存调度时的目标文档。
+        if self.path.as_deref() != Some(expected_path) {
+            return;
+        }
+        if self.read_failed || should_block_save(self.external_change.as_ref()) {
+            return;
+        }
+        if !self.is_dirty() {
+            return;
+        }
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&path, self.doc.text().as_bytes()) {
+            self.cloud_notice = format!("自动保存失败：{e}");
+            cx.notify();
+            return;
+        }
+        self.saved_text = Some(self.doc.text().to_string());
+        let uuid = self
+            .cloud_session
+            .as_ref()
+            .and_then(|session| cloud_uuid_for_path(session, Some(&path)));
+        let pushed = match (self.cloud_session.as_mut(), uuid.as_deref()) {
+            (Some(session), Some(uuid)) => Some(session.push(uuid, &path)),
+            _ => None,
+        };
+        if let Some(result) = pushed {
+            match result {
+                Ok(None) => {
+                    self.cloud_notice = "已自动保存并同步到云空间".to_owned();
+                }
+                Ok(Some(merged)) => {
+                    self.reload_watch_tab(WatchTarget::Active, &path, &merged);
+                    self.cloud_notice = "已自动保存并合并云端更新后同步".to_owned();
+                }
+                Err(error) => {
+                    self.cloud_notice = format!("已自动保存，本地待同步云端：{error}");
+                }
+            }
+        } else {
+            self.cloud_notice = "已自动保存".to_owned();
+        }
+        cx.notify();
+    }
+
+    /// 退出登录前尽力把所有已绑定云文档的本地改动写盘并推送到云端。
+    ///
+    /// 先取消自动保存、防抖，再同步当前标签状态，逐个写盘并推送；任何单个
+    /// 文档失败都不会阻止其它文档继续推送，也不会阻止最终退出登录。
+    fn flush_cloud_before_logout(&mut self) -> String {
+        self.cloud_auto_save_task = None;
+        self.sync_current_tab();
+        let Some(session) = self.cloud_session.as_ref() else {
+            self.restore_synced_tab_to_view();
+            return "已退出云空间".to_owned();
+        };
+        // 先收集待刷新的绑定文档，避免同时可变借用 session 与 tabs。
+        let mut targets: Vec<(usize, PathBuf, String)> = Vec::new();
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let Some(path) = tab.path.clone() else {
+                continue;
+            };
+            if !tab.is_dirty() {
+                continue;
+            }
+            if tab.read_failed || should_block_save(tab.external_change.as_ref()) {
+                continue;
+            }
+            if let Some(uuid) = cloud_uuid_for_path(session, Some(&path)) {
+                targets.push((idx, path, uuid));
+            }
+        }
+
+        let msg = if targets.is_empty() {
+            "已退出云空间".to_owned()
+        } else {
+            let mut pushed = 0usize;
+            let mut errors: Vec<String> = Vec::new();
+            for (idx, path, uuid) in targets {
+                let Some(tab) = self.tabs.get_mut(idx) else {
+                    continue;
+                };
+                let text = tab.doc.text().to_string();
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(e) = std::fs::write(&path, text.as_bytes()) {
+                    errors.push(format!("{}：保存失败：{e}", path.display()));
+                    continue;
+                }
+                tab.saved_text = Some(text.clone());
+                let Some(session) = self.cloud_session.as_mut() else {
+                    errors.push(format!("{}：云会话已丢失", path.display()));
+                    continue;
+                };
+                match session.push(&uuid, &path) {
+                    Ok(None) => pushed += 1,
+                    Ok(Some(merged)) => {
+                        tab.doc = Document::new(&merged);
+                        tab.saved_text = Some(merged);
+                        pushed += 1;
+                    }
+                    Err(error) => {
+                        errors.push(format!("{}：推送失败：{error}", path.display()));
+                    }
+                }
+            }
+            if errors.is_empty() {
+                format!("已推送 {pushed} 个云文档并退出云空间")
+            } else {
+                format!(
+                    "退出前已推送 {pushed} 个云文档，{} 个失败：{}",
+                    errors.len(),
+                    errors.join("；")
+                )
+            }
+        };
+
+        self.restore_synced_tab_to_view();
+        msg
+    }
+
+    /// `sync_current_tab` 后把活动标签的文档移回视图字段，避免视图停留在空占位文档。
+    fn restore_synced_tab_to_view(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        self.doc = std::mem::replace(&mut tab.doc, Document::new(""));
+        self.path = tab.path.clone();
+        self.cursors = tab.cursors.clone();
+        self.primary = tab.primary;
+        self.selecting = tab.selecting;
+        self.saved_text = tab.saved_text.clone();
+        self.external_change = tab.external_change.clone();
+        self.read_failed = tab.read_failed;
+        // 布局/高亮器在 sync 时已清空；保留当前滚动状态即可。
+        self.layout = None;
+        self.highlighter = None;
+        self.find = FindState::default();
+    }
+
+    /// 保存：无路径时走另存为；保存成功后同步 `saved_text`，使 `*` 脏标记消失
     fn save_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // D92：外部变更未解决时一律拦截，避免静默覆盖外部改动（横幅已给出解决动作）。
         if should_block_save(self.external_change.as_ref()) {
@@ -6231,10 +7951,17 @@ impl DocView {
             return;
         }
         if let Some(path) = self.path.clone() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             if let Err(e) = std::fs::write(&path, self.doc.text().as_bytes()) {
+                self.cloud_notice = format!("保存失败：{e}");
                 eprintln!("保存失败：{}", e);
+                cx.notify();
             } else {
                 self.saved_text = Some(self.doc.text().to_string());
+                // 手动保存成功后取消待执行的自动保存，避免重复写盘/推送。
+                self.cloud_auto_save_task = None;
                 // C6：本地保存已经成功，云推送只是尽力而为；失败只写提示，
                 // 离线编辑仍留在本地 outbox，绝不阻塞编辑或回滚本地文件。
                 let uuid = self
@@ -6246,10 +7973,22 @@ impl DocView {
                     _ => None,
                 };
                 if let Some(result) = pushed {
-                    self.cloud_notice = match result {
-                        Ok(()) => "本地已保存并推送云端".to_owned(),
-                        Err(error) => format!("本地已保存，云推送待重试：{error}"),
-                    };
+                    match result {
+                        Ok(None) => {
+                            self.cloud_notice = "本地已保存并推送云端".to_owned();
+                        }
+                        Ok(Some(merged)) => {
+                            self.reload_watch_tab(WatchTarget::Active, &path, &merged);
+                            self.cloud_notice =
+                                "本地已保存，已自动合并云端更新并推送".to_owned();
+                        }
+                        Err(error) => {
+                            self.cloud_notice =
+                                format!("本地已保存，云推送待重试：{error}");
+                        }
+                    }
+                } else if self.cloud_session.is_some() {
+                    self.cloud_notice = "本地已保存（当前文件未绑定云空间）".to_owned();
                 }
                 // 当前标签标题直接从 `self` 实时读取；`tabs[active]` 在切走时统一回写，
                 // 这里不能调用 `sync_current_tab`（它会把 `self.doc` move 走）。
@@ -7011,6 +8750,7 @@ impl Render for DocView {
             for (rank, &idx) in filtered.iter().enumerate() {
                 let it = &cmds[idx];
                 let act = rank == self.cmd_palette.selected;
+                let action = it.action;
                 rows.push(
                     div()
                         .id(gpui::ElementId::Name(format!("pal-{idx}").into()))
@@ -7020,7 +8760,17 @@ impl Render for DocView {
                         .text_sm()
                         .flex()
                         .justify_between()
+                        .cursor_pointer()
                         .when(act, |d| d.bg(palette.selection))
+                        .hover(|d| d.bg(palette.selected_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.cmd_palette.selected = rank;
+                                view.run_palette_action(action, window, cx);
+                            }),
+                        )
                         .child(it.title.clone())
                         .child(it.hint.clone())
                         .into_any_element(),
@@ -7030,36 +8780,78 @@ impl Render for DocView {
                 div()
                     .id("palette")
                     .absolute()
-                    .top(px(60.))
-                    .left(px(0.))
-                    .right(px(0.))
-                    .flex()
-                    .justify_center()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _window, cx| {
+                            view.close_palette(cx);
+                        }),
+                    )
                     .child(
                         div()
-                            .id("palette-box")
-                            .w(px(480.))
-                            .max_h(px(320.))
+                            .absolute()
+                            .top(px(60.))
+                            .left(px(0.))
+                            .right(px(0.))
                             .flex()
-                            .flex_col()
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.subtle)
+                            .justify_center()
                             .child(
                                 div()
-                                    .id("palette-q")
-                                    .px_3()
-                                    .py_2()
-                                    .text_sm()
-                                    .border_b_1()
+                                    .id("palette-box")
+                                    .w(px(480.))
+                                    .max_h(px(420.))
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .border_1()
                                     .border_color(palette.border)
-                                    .child(if self.cmd_palette.query.is_empty() {
-                                        "输入命令…".to_string()
-                                    } else {
-                                        self.cmd_palette.query.clone()
-                                    }),
-                            )
-                            .children(rows),
+                                    .bg(palette.panel_bg)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .id("palette-q")
+                                            .px_3()
+                                            .py_2()
+                                            .text_sm()
+                                            .border_b_1()
+                                            .border_color(palette.border)
+                                            .bg(palette.panel_bg)
+                                            .child({
+                                                let q = self.cmd_palette.query.clone();
+                                                let caret =
+                                                    if self.cursor_visible { "▏" } else { " " };
+                                                if q.is_empty() {
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(caret)
+                                                        .child(
+                                                            div()
+                                                                .text_color(palette.muted)
+                                                                .child("输入命令…"),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .child(format!("{q}{caret}"))
+                                                        .into_any_element()
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("palette-list")
+                                            .flex_1()
+                                            .min_h(px(0.))
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.cmd_palette.scroll)
+                                            .bg(palette.panel_bg)
+                                            .children(rows),
+                                    ),
+                            ),
                     ),
             )
         } else {
@@ -7130,11 +8922,6 @@ impl Render for DocView {
                         .into_any_element(),
                 );
             }
-            let query_shown = if st.query.is_empty() {
-                "输入要搜索的内容…".to_string()
-            } else {
-                st.query.clone()
-            };
             let case_label = if st.case_sensitive {
                 "Aa·开"
             } else {
@@ -7159,67 +8946,977 @@ impl Render for DocView {
                 div()
                     .id("ws-search")
                     .absolute()
-                    .top(px(60.))
-                    .left(px(0.))
-                    .right(px(0.))
-                    .flex()
-                    .justify_center()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _window, cx| {
+                            view.close_workspace_search(cx);
+                        }),
+                    )
                     .child(
                         div()
-                            .id("ws-search-box")
-                            .w(px(620.))
-                            .h(px(430.))
+                            .absolute()
+                            .top(px(60.))
+                            .left(px(0.))
+                            .right(px(0.))
                             .flex()
-                            .flex_col()
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.subtle)
+                            .justify_center()
                             .child(
-                                h_flex()
-                                    .id("ws-search-head")
-                                    .items_center()
-                                    .gap_2()
-                                    .px_3()
-                                    .py_2()
-                                    .border_b_1()
+                                div()
+                                    .id("ws-search-box")
+                                    .w(px(620.))
+                                    .h(px(430.))
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .border_1()
                                     .border_color(palette.border)
+                                    .bg(palette.panel_bg)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .id("ws-search-head")
+                                            .items_center()
+                                            .gap_2()
+                                            .px_3()
+                                            .py_2()
+                                            .border_b_1()
+                                            .border_color(palette.border)
+                                            .child(
+                                                div()
+                                                    .min_w(px(220.))
+                                                    .flex_1()
+                                                    .px_2()
+                                                    .h(px(24.))
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .border_color(palette.accent)
+                                                    .bg(palette.background)
+                                                    .text_sm()
+                                                    .child({
+                                                        let q = st.query.clone();
+                                                        let caret = if self.cursor_visible { "▏" } else { " " };
+                                                        if q.is_empty() {
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .child(caret)
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(palette.muted)
+                                                                        .child("输入要搜索的内容…"),
+                                                                )
+                                                                .into_any_element()
+                                                        } else {
+                                                            div().child(format!("{q}{caret}")).into_any_element()
+                                                        }
+                                                    }),
+                                            )
+                                            .child(div().text_xs().child(case_label)),
+                                    )
                                     .child(
                                         div()
-                                            .min_w(px(220.))
+                                            .id("ws-search-results")
                                             .flex_1()
+                                            .min_h(px(0.))
+                                            .overflow_y_scroll()
+                                            .children(rows),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ws-search-foot")
+                                            .px_3()
+                                            .py_1()
+                                            .border_t_1()
+                                            .border_color(palette.border)
+                                            .text_xs()
+                                            .text_color(palette.muted)
+                                            .child(format!(
+                                                "{summary} · ↑↓ 选择 · Enter 打开 · Cmd+Alt+C 大小写 · Esc 关闭"
+                                            )),
+                                    ),
+                            ),
+                    ),
+            )
+        } else {
+            None
+        };
+        let cloud_login_overlay = if self.cloud_login_dialog.open {
+            let username = self.cloud_login_dialog.username.clone();
+            let password_mask = "•".repeat(self.cloud_login_dialog.password.chars().count());
+            let focus_password = self.cloud_login_dialog.focus_password;
+            let error = self.cloud_login_dialog.error.clone();
+            let user_border = if focus_password {
+                palette.border
+            } else {
+                palette.accent
+            };
+            let pass_border = if focus_password {
+                palette.accent
+            } else {
+                palette.border
+            };
+            Some(
+                div()
+                    .id("cloud-login-overlay")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _window, cx| {
+                            view.close_cloud_login_dialog(cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(90.))
+                            .left(px(0.))
+                            .right(px(0.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("cloud-login-box")
+                                    .w(px(420.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_4()
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.panel_bg)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child("登录云空间"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.muted)
+                                            .child("输入云空间用户名和密码。Tab 切换字段，Enter 登录，Esc 取消。"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(palette.muted).child("用户名"))
+                                            .child(
+                                                div()
+                                                    .id("cloud-login-username")
+                                                    .px_2()
+                                                    .py_1()
+                                                    .border_1()
+                                                    .border_color(user_border)
+                                                    .bg(palette.background)
+                                                    .text_sm()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|view, _, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            view.cloud_login_dialog.focus_password = false;
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child({
+                                                        let focused = !focus_password;
+                                                        let caret = if self.cursor_visible { "▏" } else { " " };
+                                                        if username.is_empty() {
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .when(focused, |d| d.child(caret))
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(palette.muted)
+                                                                        .child("请输入用户名"),
+                                                                )
+                                                                .into_any_element()
+                                                        } else if focused {
+                                                            div().child(format!("{username}{caret}")).into_any_element()
+                                                        } else {
+                                                            div().child(username.clone()).into_any_element()
+                                                        }
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(palette.muted).child("密码"))
+                                            .child(
+                                                div()
+                                                    .id("cloud-login-password")
+                                                    .px_2()
+                                                    .py_1()
+                                                    .border_1()
+                                                    .border_color(pass_border)
+                                                    .bg(palette.background)
+                                                    .text_sm()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|view, _, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            view.cloud_login_dialog.focus_password = true;
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child({
+                                                        let focused = focus_password;
+                                                        let caret = if self.cursor_visible { "▏" } else { " " };
+                                                        if password_mask.is_empty() {
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .when(focused, |d| d.child(caret))
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(palette.muted)
+                                                                        .child("请输入密码"),
+                                                                )
+                                                                .into_any_element()
+                                                        } else if focused {
+                                                            div()
+                                                                .child(format!("{password_mask}{caret}"))
+                                                                .into_any_element()
+                                                        } else {
+                                                            div().child(password_mask.clone()).into_any_element()
+                                                        }
+                                                    }),
+                                            ),
+                                    )
+                                    .when(!error.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(gpui::hsla(0.0, 0.7, 0.5, 1.0))
+                                                .child(error),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.muted)
+                                            .child("登录成功后令牌仅保存到系统钥匙串，不写入 settings.json。"),
+                                    ),
+                            ),
+                    ),
+            )
+        } else {
+            None
+        };
+        // 云树右键菜单：应用级绝对定位 overlay，点击空白处关闭。
+        // 菜单项先关闭菜单再执行动作，避免动作里的报错弹窗被菜单盖住。
+        let cloud_menu_overlay = if let Some(menu) = self.cloud_menu.as_ref() {
+            let position = menu.position;
+            let mut items: Vec<gpui::AnyElement> = Vec::new();
+            for (action, label) in Self::cloud_menu_items(&menu.target) {
+                items.push(
+                    div()
+                        .id(gpui::ElementId::Name(
+                            format!("cloud-menu-{action:?}").into(),
+                        ))
+                        .px_3()
+                        .py_1()
+                        .text_sm()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(palette.selection))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _ev, window, cx| {
+                                cx.stop_propagation();
+                                view.run_cloud_menu_action(action, window, cx);
+                            }),
+                        )
+                        .child(label)
+                        .into_any_element(),
+                );
+            }
+            Some(
+                div()
+                    .id("cloud-menu-overlay")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _window, cx| {
+                            view.close_cloud_menu(cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|view, _, _window, cx| {
+                            view.close_cloud_menu(cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("cloud-menu")
+                            .absolute()
+                            .left(position.x)
+                            .top(position.y)
+                            .w(px(220.))
+                            .flex()
+                            .flex_col()
+                            .py_1()
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.panel_bg)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .children(items),
+                    ),
+            )
+        } else {
+            None
+        };
+        // 云空间新建/重命名输入弹窗：Enter 提交、Esc 取消（键盘入口见 `handle_key`）。
+        let cloud_prompt_overlay = if self.cloud_prompt.open {
+            let title = self.cloud_prompt.title.clone();
+            let hint = self.cloud_prompt.hint.clone();
+            let value = self.cloud_prompt.value.clone();
+            let error = self.cloud_prompt.error.clone();
+            let caret = if self.cursor_visible { "▏" } else { " " };
+            Some(
+                div()
+                    .id("cloud-prompt-overlay")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _window, cx| {
+                            view.close_cloud_prompt(cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(90.))
+                            .left(px(0.))
+                            .right(px(0.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("cloud-prompt-box")
+                                    .w(px(420.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_4()
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.panel_bg)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(title),
+                                    )
+                                    .child(div().text_xs().text_color(palette.muted).child(hint))
+                                    .child(
+                                        div()
+                                            .id("cloud-prompt-input")
                                             .px_2()
-                                            .h(px(24.))
-                                            .rounded_md()
+                                            .py_1()
                                             .border_1()
                                             .border_color(palette.accent)
                                             .bg(palette.background)
                                             .text_sm()
-                                            .child(query_shown),
+                                            .child(if value.is_empty() {
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(caret)
+                                                    .child(
+                                                        div()
+                                                            .text_color(palette.muted)
+                                                            .child("请输入名称"),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .child(format!("{value}{caret}"))
+                                                    .into_any_element()
+                                            }),
                                     )
-                                    .child(div().text_xs().child(case_label)),
-                            )
-                            .child(
-                                div()
-                                    .id("ws-search-results")
-                                    .flex_1()
-                                    .min_h(px(0.))
-                                    .overflow_y_scroll()
-                                    .children(rows),
-                            )
-                            .child(
-                                div()
-                                    .id("ws-search-foot")
-                                    .px_3()
-                                    .py_1()
-                                    .border_t_1()
-                                    .border_color(palette.border)
-                                    .text_xs()
-                                    .text_color(palette.muted)
-                                    .child(format!(
-                                        "{summary} · ↑↓ 选择 · Enter 打开 · Cmd+Alt+C 大小写 · Esc 关闭"
-                                    )),
+                                    .when(!error.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(gpui::hsla(0.0, 0.7, 0.5, 1.0))
+                                                .child(error),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_end()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("cloud-prompt-cancel")
+                                                    .px_3()
+                                                    .py_1()
+                                                    .text_sm()
+                                                    .cursor_pointer()
+                                                    .rounded(px(3.))
+                                                    .bg(palette.code_bg)
+                                                    .hover(|d| d.bg(palette.selection))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|view, _, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            view.close_cloud_prompt(cx);
+                                                        }),
+                                                    )
+                                                    .child("取消"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("cloud-prompt-ok")
+                                                    .px_3()
+                                                    .py_1()
+                                                    .text_sm()
+                                                    .cursor_pointer()
+                                                    .rounded(px(3.))
+                                                    .bg(palette.accent)
+                                                    .text_color(palette.background)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|view, _, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            view.submit_cloud_prompt(cx);
+                                                        }),
+                                                    )
+                                                    .child("确认"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.muted)
+                                            .child("Enter 确认 · Esc 取消"),
+                                    ),
                             ),
                     ),
+            )
+        } else {
+            None
+        };
+        // 分享结果弹窗：一次性 token 只在这里展示，关闭即从内存丢弃。
+        let cloud_share_overlay = if let Some(info) = self.cloud_share.as_ref() {
+            let title = info.title.clone();
+            let url = self.cloud_share_url(&info.token);
+            let url_for_copy = url.clone();
+            Some(
+                div()
+                    .id("cloud-share-overlay")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _window, cx| {
+                            view.cloud_share = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(90.))
+                            .left(px(0.))
+                            .right(px(0.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("cloud-share-box")
+                                    .w(px(520.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_4()
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.panel_bg)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(format!("分享链接：{title}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.muted)
+                                            .child("此链接仅显示一次，关闭弹窗后无法再次查看；请立即复制保存。"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("cloud-share-url")
+                                            .px_2()
+                                            .py_1()
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .bg(palette.background)
+                                            .text_sm()
+                                            .child(url),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_end()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("cloud-share-copy")
+                                                    .px_3()
+                                                    .py_1()
+                                                    .text_sm()
+                                                    .cursor_pointer()
+                                                    .rounded(px(3.))
+                                                    .bg(palette.accent)
+                                                    .text_color(palette.background)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |view, _, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    url_for_copy.clone(),
+                                                                ),
+                                                            );
+                                                            view.cloud_notice =
+                                                                "分享链接已复制到剪贴板".to_owned();
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child("复制链接"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("cloud-share-close")
+                                                    .px_3()
+                                                    .py_1()
+                                                    .text_sm()
+                                                    .cursor_pointer()
+                                                    .rounded(px(3.))
+                                                    .bg(palette.code_bg)
+                                                    .hover(|d| d.bg(palette.selection))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|view, _, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            view.cloud_share = None;
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child("关闭"),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+        } else {
+            None
+        };
+        // 删除确认：云侧删除成功也不会删除本地文件，文案里明确说明。
+        let cloud_delete_overlay =
+            if let Some(target) = self.cloud_delete_confirm.as_ref() {
+                let (kind_label, name) = match target {
+                    CloudTreeTarget::Folder { .. } => ("文件夹", self.cloud_target_label(target)),
+                    CloudTreeTarget::Document { .. } => ("云文档", self.cloud_target_label(target)),
+                    CloudTreeTarget::Space { .. } => ("知识库", self.cloud_target_label(target)),
+                };
+                Some(
+                    div()
+                        .id("cloud-delete-overlay")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, _, _window, cx| {
+                                view.cloud_delete_confirm = None;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(120.))
+                                .left(px(0.))
+                                .right(px(0.))
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id("cloud-delete-box")
+                                        .w(px(420.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .p_4()
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .bg(palette.panel_bg)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child(format!("删除{kind_label}：{name}")),
+                                        )
+                                        .child(div().text_xs().text_color(palette.muted).child(
+                                            "删除后云端不可恢复；已下载到本地的文件会保留。",
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .justify_end()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .id("cloud-delete-cancel")
+                                                        .px_3()
+                                                        .py_1()
+                                                        .text_sm()
+                                                        .cursor_pointer()
+                                                        .rounded(px(3.))
+                                                        .bg(palette.code_bg)
+                                                        .hover(|d| d.bg(palette.selection))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|view, _, _window, cx| {
+                                                                cx.stop_propagation();
+                                                                view.cloud_delete_confirm = None;
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child("取消"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("cloud-delete-ok")
+                                                        .px_3()
+                                                        .py_1()
+                                                        .text_sm()
+                                                        .cursor_pointer()
+                                                        .rounded(px(3.))
+                                                        .bg(gpui::hsla(0.0, 0.7, 0.5, 1.0))
+                                                        .text_color(palette.background)
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|view, _, _window, cx| {
+                                                                cx.stop_propagation();
+                                                                view.confirm_cloud_delete(cx);
+                                                            }),
+                                                        )
+                                                        .child("删除"),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                )
+            } else {
+                None
+            };
+        // 文档历史面板：列表只含服务端摘要，回滚前必须经过二次确认。
+        let cloud_history_overlay = if self.cloud_history.open {
+            let title = self.cloud_history.title.clone();
+            let error = self.cloud_history.error.clone();
+            let selected = self.cloud_history.selected;
+            let confirm = self.cloud_history.confirm;
+            let rows = self.cloud_history.rows.clone();
+            let mut list: Vec<gpui::AnyElement> = Vec::new();
+            if rows.is_empty() {
+                list.push(
+                    div()
+                        .id("cloud-history-empty")
+                        .px_3()
+                        .py_2()
+                        .text_sm()
+                        .text_color(palette.muted)
+                        .child("暂无历史快照")
+                        .into_any_element(),
+                );
+            }
+            for (index, row) in rows.iter().enumerate() {
+                let is_selected = selected == Some(index);
+                let time = format_revision_time(row.created_at);
+                let meta = format!("{} · {} 字节", row.author, row.size_bytes);
+                let summary = row.summary.clone();
+                list.push(
+                    div()
+                        .id(gpui::ElementId::Name(
+                            format!("cloud-rev-{index}").into(),
+                        ))
+                        .px_2()
+                        .py_1()
+                        .cursor_pointer()
+                        .when(is_selected, |d| d.bg(palette.selected_bg))
+                        .when(!is_selected, |d| d.hover(|d| d.bg(palette.selection)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _ev, _w, cx| {
+                                view.select_cloud_history(index, cx);
+                            }),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .gap_2()
+                                .child(div().text_sm().child(time))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.muted)
+                                        .child(meta),
+                                ),
+                        )
+                        .when(!summary.is_empty(), |d| {
+                            d.child(div().text_xs().text_color(palette.muted).child(summary))
+                        })
+                        .into_any_element(),
+                );
+            }
+            let detail = selected.and_then(|index| rows.get(index));
+            let mut body: Vec<gpui::AnyElement> = vec![
+                div()
+                    .text_base()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(format!("文档历史：{title}"))
+                    .into_any_element(),
+                div()
+                    .text_xs()
+                    .text_color(palette.muted)
+                    .child("快照只展示摘要；回滚会在云端生成新版本，不会直接覆盖本地未保存改动。")
+                    .into_any_element(),
+                div()
+                    .id("cloud-history-list")
+                    .min_h(px(80.))
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(palette.border)
+                    .children(list)
+                    .into_any_element(),
+            ];
+            if let Some(row) = detail {
+                let summary = if row.summary.is_empty() {
+                    "（无摘要）".to_owned()
+                } else {
+                    row.summary.clone()
+                };
+                body.push(
+                    div()
+                        .id("cloud-history-detail")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.background)
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(palette.muted)
+                                .child(format!(
+                                    "{} · {} · {} 字节",
+                                    format_revision_time(row.created_at),
+                                    row.author,
+                                    row.size_bytes
+                                )),
+                        )
+                        .child(div().child(summary))
+                        .into_any_element(),
+                );
+            }
+            if confirm {
+                if let Some(row) = detail {
+                    body.push(
+                        div()
+                            .text_sm()
+                            .text_color(palette.accent)
+                            .child(format!(
+                                "确认回滚到 {} 的快照？本地未保存改动会保留，不会被静默覆盖。",
+                                format_revision_time(row.created_at)
+                            ))
+                            .into_any_element(),
+                    );
+                }
+                body.push(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("cloud-history-cancel-confirm")
+                                .px_3()
+                                .py_1()
+                                .text_sm()
+                                .cursor_pointer()
+                                .rounded(px(3.))
+                                .bg(palette.code_bg)
+                                .hover(|d| d.bg(palette.selection))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        view.cancel_cloud_history_restore(cx);
+                                    }),
+                                )
+                                .child("取消"),
+                        )
+                        .child(
+                            div()
+                                .id("cloud-history-confirm")
+                                .px_3()
+                                .py_1()
+                                .text_sm()
+                                .cursor_pointer()
+                                .rounded(px(3.))
+                                .bg(palette.accent)
+                                .text_color(palette.background)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        view.restore_cloud_history(cx);
+                                    }),
+                                )
+                                .child("确认回滚"),
+                        )
+                        .into_any_element(),
+                );
+            } else if detail.is_some() {
+                body.push(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("cloud-history-restore")
+                                .px_3()
+                                .py_1()
+                                .text_sm()
+                                .cursor_pointer()
+                                .rounded(px(3.))
+                                .bg(palette.code_bg)
+                                .hover(|d| d.bg(palette.selection))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        view.begin_cloud_history_restore(cx);
+                                    }),
+                                )
+                                .child("回滚到此版本"),
+                        )
+                        .into_any_element(),
+                );
+            }
+            if !error.is_empty() {
+                body.push(
+                    div()
+                        .text_xs()
+                        .text_color(palette.accent)
+                        .child(error)
+                        .into_any_element(),
+                );
+            }
+            body.push(
+                div()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("cloud-history-close")
+                            .px_3()
+                            .py_1()
+                            .text_sm()
+                            .cursor_pointer()
+                            .rounded(px(3.))
+                            .text_color(palette.muted)
+                            .hover(|d| d.text_color(palette.foreground))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    view.close_cloud_history(cx);
+                                }),
+                            )
+                            .child("关闭"),
+                    )
+                    .into_any_element(),
+            );
+            Some(
+                div()
+                    .id("cloud-history-overlay")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _ev, _w, cx| {
+                            view.close_cloud_history(cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(72.))
+                            .left(px(0.))
+                            .right(px(0.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("cloud-history-box")
+                                    .w(px(560.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_4()
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.panel_bg)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .children(body),
+                            ),
+                    )
+                    .into_any_element(),
             )
         } else {
             None
@@ -7494,12 +10191,13 @@ impl Render for DocView {
                                 .into_any_element(),
                         );
                     }
-                    // 文件行：点击打开；✎ 重命名；✕ 删除。
+                    // 文件行：点击打开；✎ 重命名；✕ 删除；右键对已绑定云文档显示分享等菜单。
                     EntryKind::File => {
                         let cur = self.path.as_ref().is_some_and(|cp| cp.ends_with(&rel));
                         let full_open = full.clone();
                         let full_ren = full.clone();
                         let full_del = full.clone();
+                        let full_menu = full.clone();
                         sb.push(
                             div()
                                 .id(gpui::ElementId::Name(format!("sb-{rel}").into()))
@@ -7511,6 +10209,16 @@ impl Render for DocView {
                                 .justify_between()
                                 .items_center()
                                 .when(cur, |d| d.bg(palette.selected_bg))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                                        if let Some(target) =
+                                            view.cloud_menu_target_for_path(&full_menu)
+                                        {
+                                            view.open_cloud_menu(target, event.position, window, cx);
+                                        }
+                                    }),
+                                )
                                 // 文件行可拖拽到任意目录（含根目录标题）完成移动。
                                 .on_drag(
                                     TreeDrag {
@@ -7584,6 +10292,339 @@ impl Render for DocView {
                 }
             }
         }
+
+        // 云空间可用性只在这里判断一次：Local-only 时既不渲染面板，也不显示侧栏切换页签。
+        let cloud_available = cloud_gate(
+            &self.settings.cloud_server_url,
+            self.cloud_session.is_some(),
+        ) != CloudGate::LocalOnly;
+        let sidebar_mode = if cloud_available {
+            self.sidebar_mode
+        } else {
+            SidebarMode::Resources
+        };
+        // 云空间资源管理器：与本地资源管理器互斥，进入云模式时占满侧栏高度。
+        let cloud_panel: Option<gpui::AnyElement> = if !cloud_available {
+            None
+        } else {
+            let logged_in = self.cloud_session.is_some();
+            let header = div()
+                .id("cloud-header")
+                .h(px(28.))
+                .flex_none()
+                .px_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(palette.border)
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("云空间"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(logged_in, |d| {
+                            d.child(
+                                div()
+                                    .id("cloud-new-space")
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .hover(|d| d.text_color(palette.foreground))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|view, _ev, window, cx| {
+                                            view.open_cloud_prompt(
+                                                CloudPromptKind::NewSpace,
+                                                String::new(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("＋知识库"),
+                            )
+                        })
+                        .when(!logged_in, |d| {
+                            d.child(
+                                div()
+                                    .id("cloud-login-inline")
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(palette.link)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|view, _ev, window, cx| {
+                                            view.open_cloud_login_dialog(window, cx);
+                                        }),
+                                    )
+                                    .child("登录…"),
+                            )
+                        }),
+                );
+            let mut cloud_rows: Vec<gpui::AnyElement> = Vec::new();
+            if let Some(session) = self.cloud_session.as_ref() {
+                let rows = self.cloud_tree_rows(session);
+                if rows.is_empty() {
+                    cloud_rows.push(
+                        div()
+                            .id("cloud-empty")
+                            .px_3()
+                            .py_2()
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .child("暂无知识库；点击右上角＋知识库")
+                            .into_any_element(),
+                    );
+                }
+                for row in rows {
+                    let indent = (row.depth as f32) * 12.0 + 8.0;
+                    let current = match &row.target {
+                        CloudTreeTarget::Document { doc_uuid, .. } => self
+                            .cloud_session
+                            .as_ref()
+                            .and_then(|session| {
+                                session
+                                    .state()
+                                    .documents
+                                    .iter()
+                                    .find(|doc| &doc.doc_uuid == doc_uuid)
+                            })
+                            .and_then(|doc| doc.local_path.as_deref())
+                            .is_some_and(|path| {
+                                self.path
+                                    .as_ref()
+                                    .is_some_and(|current| current.as_os_str() == path)
+                            }),
+                        _ => false,
+                    };
+                    let target = row.target.clone();
+                    let toggle_target = row.target.clone();
+                    let menu_target = row.target.clone();
+                    let is_expandable = row.has_children;
+                    let arrow = if !is_expandable {
+                        " "
+                    } else if row.expanded {
+                        "▾"
+                    } else {
+                        "▸"
+                    };
+                    cloud_rows.push(
+                        div()
+                            .id(gpui::ElementId::Name(
+                                format!("cloud-row-{}", row.label).into(),
+                            ))
+                            .pl(px(indent))
+                            .pr_2()
+                            .py_0p5()
+                            .text_sm()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .when(current, |d| d.bg(palette.selected_bg))
+                            .hover(|d| d.bg(palette.selection))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                                    view.open_cloud_menu(
+                                        menu_target.clone(),
+                                        event.position,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .truncate()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |view, _ev, _window, cx| {
+                                            match &toggle_target {
+                                                CloudTreeTarget::Space { .. }
+                                                | CloudTreeTarget::Folder { .. } => {
+                                                    if is_expandable
+                                                        && let Some(key) =
+                                                            toggle_target.expand_key()
+                                                    {
+                                                        view.toggle_cloud_expanded(key, cx);
+                                                    }
+                                                }
+                                                CloudTreeTarget::Document { doc_uuid, .. } => {
+                                                    view.open_cloud_document(doc_uuid, cx);
+                                                }
+                                            }
+                                        }),
+                                    )
+                                    .child(arrow)
+                                    .child(row.label.clone()),
+                            )
+                            .when(!row.detail.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(palette.muted)
+                                        .child(row.detail.clone()),
+                                )
+                            })
+                            .into_any_element(),
+                    );
+                    let _ = target;
+                }
+            } else {
+                cloud_rows.push(
+                    div()
+                        .id("cloud-needs-login")
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .child("已配置云服务，尚未登录。登录后可浏览知识库、文件夹与文档。")
+                        .into_any_element(),
+                );
+            }
+            // 回收站与用量放在云面板底部：不再占用命令面板，也不与本地资源管理器抢空间。
+            let trash_rows = self.cloud_trash_rows.clone();
+            let usage = self.cloud_usage.clone();
+            let trash_open = self.cloud_trash_open;
+            let mut summary: Vec<gpui::AnyElement> = Vec::new();
+            if logged_in {
+                summary.push(
+                    div()
+                        .id("cloud-trash-header")
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .border_t_1()
+                        .border_color(palette.border)
+                        .hover(|d| d.bg(palette.selection))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, _ev, _w, cx| view.toggle_cloud_trash(cx)),
+                        )
+                        .child(format!("回收站（{}）", trash_rows.len()))
+                        .child(if trash_open { "▾" } else { "▸" })
+                        .into_any_element(),
+                );
+                if trash_open {
+                    if trash_rows.is_empty() {
+                        summary.push(
+                            div()
+                                .id("cloud-trash-empty")
+                                .px_3()
+                                .py_1()
+                                .text_xs()
+                                .text_color(palette.muted)
+                                .child("回收站为空")
+                                .into_any_element(),
+                        );
+                    } else {
+                        for row in &trash_rows {
+                            let trash_id = row.trash_id.clone();
+                            summary.push(
+                                div()
+                                    .id(gpui::ElementId::Name(
+                                        format!("cloud-trash-{}", row.trash_id).into(),
+                                    ))
+                                    .pl_3()
+                                    .pr_2()
+                                    .py_0p5()
+                                    .text_xs()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div().flex_1().min_w(px(0.)).truncate().child(format!(
+                                            "{}（{}）",
+                                            row.title,
+                                            cloud_entity_type_label(&row.entity_type)
+                                        )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(gpui::ElementId::Name(
+                                                format!("cloud-trash-restore-{}", row.trash_id)
+                                                    .into(),
+                                            ))
+                                            .flex_none()
+                                            .cursor_pointer()
+                                            .text_color(palette.link)
+                                            .hover(|d| d.text_color(palette.foreground))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |view, _ev, _w, cx| {
+                                                    view.restore_cloud_trash(&trash_id, cx);
+                                                }),
+                                            )
+                                            .child("恢复"),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                }
+                summary.push(
+                    div()
+                        .id("cloud-usage")
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .border_t_1()
+                        .border_color(palette.border)
+                        .child(if usage.is_empty() {
+                            "用量：加载中…".to_owned()
+                        } else {
+                            usage
+                        })
+                        .into_any_element(),
+                );
+            }
+            Some(
+                div()
+                    .id("cloud-panel")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(
+                        div()
+                            .id("cloud-list")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .children(cloud_rows),
+                    )
+                    .child(
+                        div()
+                            .id("cloud-summary")
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .children(summary),
+                    )
+                    .into_any_element(),
+            )
+        };
 
         // 右侧大纲面板（目录导航）
         let mut ol: Vec<gpui::AnyElement> = Vec::new();
@@ -7662,7 +10703,7 @@ impl Render for DocView {
                     cx.notify();
                 }),
             );
-        let sidebar_el = div()
+        let mut sidebar_el = div()
             .id("sidebar")
             .w(self.sidebar_width)
             .flex_none()
@@ -7671,11 +10712,12 @@ impl Render for DocView {
             .border_color(palette.border)
             .bg(palette.subtle)
             .flex()
-            .flex_col()
+            .flex_col();
+        // 资源与云空间二选一：只渲染当前模式的内容，避免两个列表同时挤在侧栏。
+        if sidebar_mode == SidebarMode::Resources {
             // 标题栏固定；列表单独滚动。`min_h(0)` 让 flex 子项可收缩到内容高以下，
             // 否则 flex 项默认按内容高度撑开，滚动容器永远不出现（D75）。
-            .child(sb_header)
-            .child(
+            sidebar_el = sidebar_el.child(sb_header).child(
                 div()
                     .id("sidebar-list")
                     .flex_1()
@@ -7683,6 +10725,70 @@ impl Render for DocView {
                     .overflow_y_scroll()
                     .children(sb),
             );
+        } else if let Some(panel) = cloud_panel {
+            sidebar_el = sidebar_el.child(panel);
+        }
+        // 底部切换页签只在云功能可用（非 Local-only）时出现。
+        if cloud_available {
+            let resources_active = sidebar_mode == SidebarMode::Resources;
+            let cloud_active = sidebar_mode == SidebarMode::Cloud;
+            sidebar_el = sidebar_el.child(
+                h_flex()
+                    .id("sidebar-tabs")
+                    .flex_none()
+                    .h(px(28.))
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .child(
+                        div()
+                            .id("sidebar-tab-resources")
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(resources_active, |d| {
+                                d.bg(palette.selected_bg).text_color(palette.foreground)
+                            })
+                            .when(!resources_active, |d| {
+                                d.text_color(palette.muted)
+                                    .hover(|d| d.bg(palette.selection))
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _ev, _w, cx| {
+                                    view.set_sidebar_mode(SidebarMode::Resources, cx);
+                                }),
+                            )
+                            .child("资源"),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-tab-cloud")
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(cloud_active, |d| {
+                                d.bg(palette.selected_bg).text_color(palette.foreground)
+                            })
+                            .when(!cloud_active, |d| {
+                                d.text_color(palette.muted)
+                                    .hover(|d| d.bg(palette.selection))
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _ev, _w, cx| {
+                                    view.set_sidebar_mode(SidebarMode::Cloud, cx);
+                                }),
+                            )
+                            .child("云空间"),
+                    ),
+            );
+        }
         // 侧栏分隔条：按下后由 `#app` 的 move/up 监听统一改宽度，避免鼠标快速移出
         // 4px 手柄后丢失拖拽（D58）。
         let sidebar_resize = div()
@@ -7768,7 +10874,11 @@ impl Render for DocView {
                 .child("+")
                 .into_any_element(),
         );
-        let tabbar_el = h_flex()
+        // 文档历史入口只在“当前文件已绑定云文档”时出现在标签栏右侧。
+        let history_bound = self.cloud_session.as_ref().is_some_and(|session| {
+            cloud_uuid_for_path(session, self.path.as_deref()).is_some()
+        });
+        let mut tabbar = h_flex()
             .id("tabbar")
             .w_full()
             .h(px(26.))
@@ -7777,6 +10887,27 @@ impl Render for DocView {
             .border_color(palette.border)
             .bg(palette.subtle)
             .children(tbc);
+        if history_bound {
+            tabbar = tabbar
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("doc-history")
+                        .flex_none()
+                        .px_2()
+                        .py_0p5()
+                        .text_xs()
+                        .cursor_pointer()
+                        .text_color(palette.muted)
+                        .hover(|d| d.text_color(palette.foreground))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, _ev, _w, cx| view.open_cloud_history(cx)),
+                        )
+                        .child("历史"),
+                );
+        }
+        let tabbar_el = tabbar;
         // D92：外部变更横幅（非模态），常驻标签栏下方直到用户显式选择。
         // 修改给「使用磁盘版本 / 保留本地版本」，删除给「关闭标签 / 另存为…」；
         // 按钮文案由纯函数 `external_change_banner` 给出，这里只做 GPUI 渲染与点击派发。
@@ -7827,6 +10958,64 @@ impl Render for DocView {
                     );
                 }
                 row.into_any_element()
+            });
+        // C6：远端更新横幅（非模态）。定时探测只负责提示，用户点击「拉取」才写盘。
+        let cloud_remote_banner: Option<gpui::AnyElement> =
+            self.cloud_remote_update.as_ref().map(|update| {
+                let title = if update.title.is_empty() {
+                    "当前云文档".to_owned()
+                } else {
+                    update.title.clone()
+                };
+                h_flex()
+                    .id("cloud-remote-banner")
+                    .w_full()
+                    .flex_none()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(palette.link)
+                    .bg(palette.subtle)
+                    .text_sm()
+                    .child(div().flex_none().text_color(palette.link).child("☁"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(format!("云端有更新：{title}")),
+                    )
+                    .child(
+                        div()
+                            .id("cloud-remote-pull")
+                            .flex_none()
+                            .cursor_pointer()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(3.))
+                            .bg(palette.code_bg)
+                            .on_click(cx.listener(|view, _ev, _window, cx| {
+                                view.pull_remote_update(cx);
+                            }))
+                            .child("拉取"),
+                    )
+                    .child(
+                        div()
+                            .id("cloud-remote-dismiss")
+                            .flex_none()
+                            .cursor_pointer()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(3.))
+                            .text_color(palette.muted)
+                            .hover(|d| d.text_color(palette.foreground))
+                            .on_click(cx.listener(|view, _ev, _window, cx| {
+                                view.dismiss_remote_update(cx);
+                            }))
+                            .child("稍后"),
+                    )
+                    .into_any_element()
             });
         // D83：导出反馈占用状态栏右侧提示位，失败用强调色、进行中用链接色。
         let (mut status_hint, status_hint_alert) = status_bar_hint(self.export_status.as_ref());
@@ -7904,6 +11093,7 @@ impl Render for DocView {
             );
         div()
             .id("app")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -7993,6 +11183,8 @@ impl Render for DocView {
                             .child(tabbar_el)
                             // D92：外部变更横幅紧随标签栏，不随正文滚动（非模态）。
                             .children(external_banner)
+                            // C6：云端更新提示同样非模态，点击后才会拉取。
+                            .children(cloud_remote_banner)
                             .key_context("mazha-doc")
                             .on_action(cx.listener(|view, _: &InsertTab, _window, cx| {
                                 view.handle_tab_action(false, cx);
@@ -8153,8 +11345,6 @@ impl Render for DocView {
                             )
                             // 查找/替换条（`Cmd+F` 展开时才渲染）
                             .children(find_bar)
-                            .children(palette_overlay)
-                            .children(workspace_search_overlay)
                             // 正文滚动区：滚动**只包正文**——标签栏不随之卷走。
                             // 自己 `track_scroll` 绑定 `self.scroll`：可见区/滚动量回填到该句柄，
                             // 供命中测试与光标滚动跟随使用；DocElement 上报绝对像素高度，
@@ -8183,13 +11373,25 @@ impl Render for DocView {
                                                 .viewport_from_layout(),
                                         ),
                                     ),
-                            ),
+                            )
+                            // 浮层放在 editor 之后：GPUI 无 z-index，后绘制者在上层，
+                            // 才能保证不透明遮罩覆盖正文并拦截点击/滚轮。
+                            .children(palette_overlay)
+                            .children(workspace_search_overlay)
+                            .children(cloud_login_overlay),
                     )
                     .when(self.outline_open, |d| {
                         d.child(outline_resize).child(outline_panel)
                     }),
             )
             .child(status_bar)
+            // 云空间弹层统一挂到根节点末尾：坐标以窗口左上角为基准，
+            // 且后绘制保证覆盖侧栏与正文。
+            .children(cloud_menu_overlay)
+            .children(cloud_prompt_overlay)
+            .children(cloud_share_overlay)
+            .children(cloud_delete_overlay)
+            .children(cloud_history_overlay)
     }
 }
 
@@ -8210,6 +11412,38 @@ impl EntityInputHandler for DocView {
         _: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.has_active_overlay_input() {
+            let field = if self.cloud_login_dialog.open {
+                if self.cloud_login_dialog.focus_password {
+                    self.cloud_login_dialog.password.as_str()
+                } else {
+                    self.cloud_login_dialog.username.as_str()
+                }
+            } else if self.cloud_prompt.open {
+                self.cloud_prompt.value.as_str()
+            } else if self.workspace_search.open {
+                self.workspace_search.query.as_str()
+            } else if self.cmd_palette.open {
+                self.cmd_palette.query.as_str()
+            } else if self.find.open {
+                if self.find.focus_replace {
+                    self.find.replace.as_str()
+                } else {
+                    self.find.query.as_str()
+                }
+            } else {
+                ""
+            };
+            let start = utf16_index_to_byte(field, range.start).min(field.len());
+            let end = utf16_index_to_byte(field, range.end).min(field.len());
+            let (s, e) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            *adjusted_range = Some(byte_to_utf16_index(field, s)..byte_to_utf16_index(field, e));
+            return Some(field[s..e].to_string());
+        }
         let (start, end) = self.source_range_from_utf16(range)?;
         let text = self.doc.try_slice(start..end).ok()?.into_owned();
         let (u_lo, u_hi) = self.utf16_range(start, end);
@@ -8224,6 +11458,9 @@ impl EntityInputHandler for DocView {
         _: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if let Some(sel) = self.overlay_selected_text_range() {
+            return Some(sel);
+        }
         let c = self.primary_cursor();
         let (start, end, reversed) = match c.anchor {
             Some(anchor) if anchor != c.caret => {
@@ -8248,6 +11485,9 @@ impl EntityInputHandler for DocView {
     /// 内部 `marked` 存的是源字节区间，返回给 AppKit 前必须换算成 UTF-16，
     /// 否则 `setMarkedText:` 的替换区间会与文档错位，组合文本会不断被追加/错删。
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if self.has_active_overlay_input() {
+            return self.overlay_marked_text_range();
+        }
         let marked = self.primary_cursor().marked.clone()?;
         let (lo, hi) = self.utf16_range(marked.start, marked.end);
         Some(lo..hi)
@@ -8255,6 +11495,9 @@ impl EntityInputHandler for DocView {
 
     /// IME 取消组合：删除 marked 区间文本，光标回到组合起点。
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_unmark_text(cx) {
+            return;
+        }
         let c = self.primary_cursor_mut();
         if let Some(marked) = c.marked.take() {
             let at = marked.start;
@@ -8270,11 +11513,13 @@ impl EntityInputHandler for DocView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self.ime_target(range.clone());
+        if self.overlay_ime_replace(range.clone(), text, None, cx) {
+            return;
+        }
+        let target = self.ime_target(range);
         self.replace_selection_with_inner(target, text, cx);
     }
 
-    /// 替换并进入组合状态：写入 `new_text`，把该区间标记为 marked，并设定组合内选区。
     /// 替换并进入组合状态：写入 `new_text`，把该区间标记为 marked，并设定组合内选区。
     ///
     /// `range`/`new_selected_range` 都是 UTF-16（后者相对 `new_text` 起点）。
@@ -8286,6 +11531,13 @@ impl EntityInputHandler for DocView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_active_overlay_input() {
+            let marked = Some(0..new_text.encode_utf16().count());
+            self.overlay_ime_replace(range, new_text, marked, cx);
+            // 浮层输入框暂无组合内选区高亮；忽略 new_selected_range。
+            let _ = new_selected_range;
+            return;
+        }
         let target = self.ime_target(range.clone());
         let start = target.start;
         self.replace_selection_with_inner(target, new_text, cx);
@@ -8305,6 +11557,7 @@ impl EntityInputHandler for DocView {
             c.caret = abs_end;
         }
         cx.notify();
+        self.schedule_cloud_auto_save(cx);
     }
 
     /// IME 需要在屏幕上高亮某个 UTF-16 区间时（如组合下划线），换算成屏幕矩形。
@@ -8409,6 +11662,15 @@ fn utf16_index_to_byte(text: &str, index: usize) -> usize {
     text.len()
 }
 
+/// UTF-8 字节偏移（钳到字符边界）→ UTF-16 码元下标。
+fn byte_to_utf16_index(text: &str, byte: usize) -> usize {
+    let mut b = byte.min(text.len());
+    while b > 0 && !text.is_char_boundary(b) {
+        b -= 1;
+    }
+    text[..b].encode_utf16().count()
+}
+
 /// 键盘事件 → 光标移动 / 编辑命令 / 撤销重做 / 全选。
 ///
 /// 字符输入主要经 IME（`EntityInputHandler::replace_text_in_range`）送达；
@@ -8447,11 +11709,40 @@ fn handle_key(
         return;
     }
 
-    // 全工作区搜索（Cmd+Shift+F）：在其它浮层之前拦截，保证任何状态下都能打开。
-    // 已展开时重复按下不清空查询（只聚焦面板），避免误覆盖输入。
+    // 云分享/删除确认/右键菜单：同样属于模态层，Esc 关闭并吞掉其它按键，
+    // 避免文字输入穿透到背后的编辑器。
+    if view.cloud_share.is_some()
+        || view.cloud_delete_confirm.is_some()
+        || view.cloud_menu.is_some()
+        || view.cloud_history.open
+    {
+        if event.keystroke.key.as_str() == "escape" {
+            view.cloud_share = None;
+            view.cloud_delete_confirm = None;
+            view.cloud_menu = None;
+            view.close_cloud_history(cx);
+            cx.notify();
+        }
+        cx.stop_propagation();
+        return;
+    }
+
+    // 云空间登录/新建重命名弹窗：模态拦截，避免按键穿透到编辑器。
+    if view.cloud_login_dialog.open {
+        handle_cloud_login_key(view, event, cx);
+        return;
+    }
+    if view.cloud_prompt.open {
+        handle_cloud_prompt_key(view, event, cx);
+        return;
+    }
+
+    // 全工作区搜索（Cmd+Shift+F）：在其它浮层之前拦截，保证任何状态下都能打开/关闭。
     if m.platform && shift && event.keystroke.key.as_str() == "f" {
-        if !view.workspace_search.open {
-            view.open_workspace_search(cx);
+        if view.workspace_search.open {
+            view.close_workspace_search(cx);
+        } else {
+            view.open_workspace_search(window, cx);
         }
         cx.stop_propagation();
         return;
@@ -8535,7 +11826,7 @@ fn handle_key(
                 view.open_find(cx);
             }
             "p" if m.platform => {
-                view.open_palette(cx);
+                view.open_palette(window, cx);
             }
             "o" if m.platform && shift => {
                 view.outline_open = !view.outline_open;
@@ -8659,6 +11950,122 @@ fn handle_key(
     cx.notify();
 }
 
+/// 将 GPUI 按键名转成可打印字符（用于无 IME 的简单输入框）。
+fn printable_char_from_key(key: &str, _shift: bool) -> Option<char> {
+    if key == "space" {
+        return Some(' ');
+    }
+    let mut chars = key.chars();
+    let ch = chars.next()?;
+    if chars.next().is_none() && !ch.is_control() {
+        return Some(ch);
+    }
+    None
+}
+
+/// 云空间登录弹窗按键处理：模态输入，避免穿透到编辑器。
+fn handle_cloud_login_key(view: &mut DocView, event: &KeyDownEvent, cx: &mut Context<DocView>) {
+    let m = &event.keystroke.modifiers;
+    let key = event.keystroke.key.as_str();
+    cx.stop_propagation();
+    if key == "escape" {
+        view.close_cloud_login_dialog(cx);
+        return;
+    }
+    if key == "tab" {
+        view.cloud_login_dialog.focus_password = !view.cloud_login_dialog.focus_password;
+        view.cloud_login_dialog.error.clear();
+        cx.notify();
+        return;
+    }
+    if key == "enter" || key == "return" {
+        view.submit_cloud_login_dialog(cx);
+        return;
+    }
+    if key == "backspace" {
+        let field = if view.cloud_login_dialog.focus_password {
+            &mut view.cloud_login_dialog.password
+        } else {
+            &mut view.cloud_login_dialog.username
+        };
+        field.pop();
+        view.cloud_login_dialog.error.clear();
+        cx.notify();
+        return;
+    }
+    // 支持 Cmd/Ctrl+V 粘贴到当前字段。
+    if m.platform && key == "v" {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            let clean: String = text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
+            let field = if view.cloud_login_dialog.focus_password {
+                &mut view.cloud_login_dialog.password
+            } else {
+                &mut view.cloud_login_dialog.username
+            };
+            field.push_str(&clean);
+            view.cloud_login_dialog.error.clear();
+            cx.notify();
+        }
+        return;
+    }
+    // 忽略其它 Cmd 组合，避免触发编辑器命令。
+    if m.platform || m.control {
+        return;
+    }
+    if let Some(ch) = printable_char_from_key(key, m.shift) {
+        let field = if view.cloud_login_dialog.focus_password {
+            &mut view.cloud_login_dialog.password
+        } else {
+            &mut view.cloud_login_dialog.username
+        };
+        field.push(ch);
+        view.cloud_login_dialog.error.clear();
+        cx.notify();
+    }
+}
+
+/// 云空间新建/重命名弹窗按键处理：单行文本输入，Enter 提交、Esc 取消。
+fn handle_cloud_prompt_key(view: &mut DocView, event: &KeyDownEvent, cx: &mut Context<DocView>) {
+    let m = &event.keystroke.modifiers;
+    let key = event.keystroke.key.as_str();
+    cx.stop_propagation();
+    if key == "escape" {
+        view.close_cloud_prompt(cx);
+        return;
+    }
+    if key == "enter" || key == "return" {
+        view.submit_cloud_prompt(cx);
+        return;
+    }
+    if key == "backspace" {
+        view.cloud_prompt.value.pop();
+        view.cloud_prompt.error.clear();
+        cx.notify();
+        return;
+    }
+    if m.platform && key == "v" {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            let clean: String = text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
+            view.cloud_prompt.value.push_str(&clean);
+            view.cloud_prompt.error.clear();
+            cx.notify();
+        }
+        return;
+    }
+    if m.platform || m.control {
+        return;
+    }
+    if let Some(ch) = printable_char_from_key(key, m.shift) {
+        view.cloud_prompt.value.push(ch);
+        view.cloud_prompt.error.clear();
+        cx.notify();
+    }
+}
+
 /// 命令面板展开时的按键处理（`handle_key` 在 `cmd_palette.open` 时全部转到这里）。
 ///
 /// 语义：可打印字符追加到查询、`Backspace` 删除、`↑`/`↓` 移动选择、`Enter` 执行、
@@ -8671,6 +12078,7 @@ fn handle_palette_key(
 ) {
     let m = &event.keystroke.modifiers;
     let key = event.keystroke.key.as_str();
+    cx.stop_propagation();
     // Cmd+P 再按：关闭
     if m.platform && key == "p" {
         view.close_palette(cx);
@@ -8687,11 +12095,17 @@ fn handle_palette_key(
             if !filtered.is_empty() {
                 view.cmd_palette.selected =
                     (view.cmd_palette.selected + filtered.len() - 1) % filtered.len();
+                view.cmd_palette
+                    .scroll
+                    .scroll_to_item(view.cmd_palette.selected);
             }
         }
         "down" => {
             if !filtered.is_empty() {
                 view.cmd_palette.selected = (view.cmd_palette.selected + 1) % filtered.len();
+                view.cmd_palette
+                    .scroll
+                    .scroll_to_item(view.cmd_palette.selected);
             }
         }
         "enter" | "return" => {
@@ -8704,12 +12118,14 @@ fn handle_palette_key(
         "backspace" => {
             view.cmd_palette.query.pop();
             view.cmd_palette.selected = 0;
+            view.cmd_palette.scroll.scroll_to_item(0);
         }
         _ => {
             // 可打印 ASCII 直键兜底（命令面板无 IME）
             if key.chars().count() == 1 && !key.chars().next().unwrap().is_control() {
                 view.cmd_palette.query.push(key.chars().next().unwrap());
                 view.cmd_palette.selected = 0;
+                view.cmd_palette.scroll.scroll_to_item(0);
             }
         }
     }
@@ -8728,6 +12144,7 @@ fn handle_workspace_search_key(
 ) {
     let m = &event.keystroke.modifiers;
     let key = event.keystroke.key.as_str();
+    cx.stop_propagation();
 
     if m.control || m.platform {
         match key {
@@ -8735,7 +12152,7 @@ fn handle_workspace_search_key(
             "f" if m.platform && m.shift => view.close_workspace_search(cx),
             "c" if m.platform && m.alt => {
                 view.workspace_search.case_sensitive = !view.workspace_search.case_sensitive;
-                view.recompute_workspace_hits();
+                view.recompute_workspace_hits(cx);
                 cx.notify();
             }
             _ => {}
@@ -8764,18 +12181,18 @@ fn handle_workspace_search_key(
         }
         "backspace" => {
             view.workspace_search.query.pop();
-            view.recompute_workspace_hits();
+            view.recompute_workspace_hits(cx);
             cx.notify();
         }
         "delete" => {
             view.workspace_search.query.clear();
-            view.recompute_workspace_hits();
+            view.recompute_workspace_hits(cx);
             cx.notify();
         }
         k if k.chars().count() == 1 && !k.chars().next().unwrap().is_control() => {
             // 可打印 ASCII 直键兜底（与命令面板/查找条一致，不走 IME）。
             view.workspace_search.query.push(k.chars().next().unwrap());
-            view.recompute_workspace_hits();
+            view.recompute_workspace_hits(cx);
             cx.notify();
         }
         _ => {}
@@ -11972,13 +15389,22 @@ impl Element for DocElement {
                 );
             }
 
-            // 光标竖线：仅在焦点在编辑区且处于闪烁可见相位时绘制。
-            let (cursor_visible, focused) = {
+            // 光标竖线：仅在焦点在编辑区且处于闪烁可见相位时绘制；浮层输入框激活时隐藏正文光标。
+            let (cursor_visible, focused, overlay_active) = {
                 let view = self.view.read(cx);
-                (view.cursor_visible, view.focus.is_focused(window))
+                (
+                    view.cursor_visible,
+                    view.focus.is_focused(window),
+                    view.cmd_palette.open
+                        || view.workspace_search.open
+                        || view.cloud_login_dialog.open
+                        || view.cloud_prompt.open
+                        || view.find.open,
+                )
             };
             if cursor_visible
                 && focused
+                && !overlay_active
                 && let Some(col) = block.caret_col
                 && let Some(p) = block.position_of_col(col)
             {
@@ -12085,7 +15511,34 @@ fn main() {
                 apply_theme_preference(settings.theme, window, cx);
                 let view = cx.new(|cx| DocView::new(path.as_ref(), settings.clone(), window, cx));
                 // D92：窗口建好即按当前工作区根启动一次监听；根变化/关窗由视图自身维护句柄。
-                view.update(cx, |view, cx| view.setup_workspace_watch(cx));
+                view.update(cx, |view, cx| {
+                    view.setup_workspace_watch(cx);
+                    // C6：已登录时启动 60 秒云空间自动探测；Local-only 时直接返回。
+                    view.start_cloud_auto_refresh(cx);
+                });
+                // C6：已登录云会话在启动后异步刷新，避免阻塞窗口创建；失败只写状态提示。
+                let refresh_view = view.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    refresh_view.update(cx, |view, cx| {
+                        if let Some(session) = view.cloud_session.as_mut() {
+                            match session.refresh() {
+                                Ok(()) => {
+                                    if view.cloud_notice.is_empty() {
+                                        view.cloud_notice = "云空间已同步".to_owned();
+                                    }
+                                }
+                                Err(error) => {
+                                    view.cloud_notice = format!("云空间同步失败：{error}");
+                                }
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
                 // 打开即聚焦，键盘事件直接可用
                 let focus = view.read(cx).focus.clone();
                 window.focus(&focus, cx);
