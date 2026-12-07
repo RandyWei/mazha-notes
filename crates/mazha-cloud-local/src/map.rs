@@ -139,6 +139,27 @@ impl CloudMap {
         self.file.bindings.is_empty()
     }
 
+    /// 遍历全部绑定（工作区相对路径, 云文档 ID）。
+    pub fn bindings(&self) -> impl Iterator<Item = (&str, &DocUuid)> {
+        self.file
+            .bindings
+            .iter()
+            .map(|(path, uuid)| (path.as_str(), uuid))
+    }
+
+    /// 按云文档 ID 解除绑定；不存在时返回 `false`。
+    ///
+    /// 仅修改内存映射，需调用 [`CloudMap::save`] 落盘。
+    pub fn unbind(&mut self, uuid: &DocUuid) -> bool {
+        let Some(path) = self.by_uuid.remove(uuid) else {
+            return false;
+        };
+        self.file
+            .bindings
+            .retain(|(p, u)| !(u == uuid && p == &path));
+        true
+    }
+
     /// 把当前映射原子写入 `cloud-map.bin`。
     ///
     /// # Errors

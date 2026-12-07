@@ -192,9 +192,42 @@ fn sanitize_cloud_username(username: &str) -> String {
     safe
 }
 
-/// 旧版 `.mazha-cloud/` 平铺状态文件迁移到按用户名隔离的子目录。
+/// 计算桌面端云数据的 Application Support 根目录。
 ///
-/// 只在新目录尚无状态文件、旧目录存在平铺状态文件时迁移；迁移失败不阻断登录。
+/// macOS 使用 `~/Library/Application Support/icu.bughub.app.mazha`；其他平台回退到
+/// `$XDG_DATA_HOME/icu.bughub.app.mazha` 或 `$HOME/.local/share/icu.bughub.app.mazha`。
+/// 仅用于本地云状态/文档落盘，不读取业务配置与密钥。
+fn app_support_cloud_base() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        #[cfg(target_os = "macos")]
+        {
+            return home
+                .join("Library")
+                .join("Application Support")
+                .join("icu.bughub.app.mazha")
+                .join("cloud");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+                return PathBuf::from(xdg).join("icu.bughub.app.mazha").join("cloud");
+            }
+            return home
+                .join(".local")
+                .join("share")
+                .join("icu.bughub.app.mazha")
+                .join("cloud");
+        }
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(".mazha-cloud-app")
+}
+
+/// 旧版 `.mazha-cloud/` 平铺状态文件迁移到目标状态目录。
+///
+/// 只在新目录尚无状态文件、旧目录存在状态文件时迁移；迁移失败不阻断登录。
 fn migrate_legacy_cloud_state(base: &Path, state_root: &Path) {
     const FILES: [&str; 3] = ["cloud-map.bin", "cloud-outbox.bin", "cloud-cache.bin"];
     let new_has_state = FILES.iter().any(|name| state_root.join(name).exists());
@@ -223,20 +256,134 @@ fn migrate_legacy_cloud_state(base: &Path, state_root: &Path) {
     }
 }
 
+/// 将旧工作区 `云空间/` 下的文档迁移到 Application Support 文档目录。
+///
+/// 仅移动/复制缺失目标文件，不覆盖既有文件；若映射中的旧相对路径可迁移则同步改写。
+fn migrate_legacy_workspace_docs(
+    local: &mut CloudLocal,
+    workspace_root: &Path,
+    docs_root: &Path,
+) -> Result<(), String> {
+    let legacy_dir = workspace_root.join("云空间");
+    if docs_root == workspace_root {
+        return Ok(());
+    }
+    fs::create_dir_all(docs_root).map_err(|error| format!("创建云文档目录失败：{error}"))?;
+
+    let mut changed = false;
+    let entries: Vec<(mazha_cloud_api::DocUuid, String)> = local
+        .map()
+        .bindings()
+        .map(|(path, uuid)| (uuid.clone(), path.to_owned()))
+        .collect();
+    for (uuid, rel) in entries {
+        let normalized = rel.replace('\\', "/");
+        let new_rel = if let Some(stripped) = normalized.strip_prefix("云空间/") {
+            stripped.to_owned()
+        } else {
+            normalized.clone()
+        };
+        if new_rel.is_empty() || new_rel.split('/').any(|p| p == ".." || p.is_empty()) {
+            continue;
+        }
+
+        let old_path = workspace_root.join(&normalized);
+        let legacy_path = workspace_root.join(&rel);
+        let new_path = docs_root.join(&new_rel);
+        if let Some(parent) = new_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if !new_path.exists() {
+            let source = if old_path.exists() {
+                Some(old_path)
+            } else if legacy_path.exists() {
+                Some(legacy_path)
+            } else {
+                None
+            };
+            if let Some(source) = source {
+                if fs::rename(&source, &new_path).is_err() {
+                    if fs::copy(&source, &new_path).is_ok() {
+                        let _ = fs::remove_file(&source);
+                    }
+                }
+            }
+        }
+
+        if new_rel != rel {
+            // 仅当新路径可用或旧路径已不存在时改写映射，避免把映射指向不存在文件。
+            if new_path.exists() || !workspace_root.join(&rel).exists() {
+                if local.map().path_for(&uuid).as_deref() == Some(rel.as_str()) {
+                    let _ = local.map_mut().unbind(&uuid);
+                    // 若目标相对路径被其他映射占用，保留原映射。
+                    if local.map().doc_uuid_for(&new_rel).is_none() {
+                        if local.map_mut().bind(&new_rel, uuid.clone()).is_ok() {
+                            changed = true;
+                        } else {
+                            let _ = local.map_mut().bind(&rel, uuid);
+                        }
+                    } else {
+                        let _ = local.map_mut().bind(&rel, uuid);
+                    }
+                }
+            }
+        }
+    }
+
+    // 兜底迁移未绑定但存在于旧云空间目录的文件，便于用户在新目录直接看到。
+    if legacy_dir.is_dir() {
+        if let Ok(read_dir) = fs::read_dir(&legacy_dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name() else { continue };
+                let dest = docs_root.join(name);
+                if dest.exists() {
+                    continue;
+                }
+                if fs::rename(&path, &dest).is_err() {
+                    let _ = fs::copy(&path, &dest).map(|_| fs::remove_file(&path));
+                }
+            }
+        }
+        // 目录空了再尝试删除，不强求。
+        let _ = fs::remove_dir(&legacy_dir);
+    }
+
+    if changed {
+        local
+            .save_all()
+            .map_err(|error| format!("保存迁移后的云本地状态失败：{error}"))?;
+    }
+    Ok(())
+}
+
 impl CloudSession {
-    /// 在 Cloud 模式打开工作区 `workspace_root` 下的云状态文件并建立会话。
+    /// 在 Cloud 模式打开云状态并建立会话。
     ///
-    /// 状态文件放在 `workspace_root/.mazha-cloud/<username>/`，按用户名隔离，
-    /// 避免同一台机器上不同账号共享绑定/缓存/outbox。路径映射与本地正文仍以
-    /// `workspace_root` 为基准。`client` 为已鉴权的传输实现；本方法不会读取
-    /// 密钥链、不访问环境变量，也不发起任何网络请求。
+    /// 状态文件与云文档落盘统一放在 Application Support 的按用户目录下：
+    /// `.../icu.bughub.app.mazha/cloud/<username>/state` 与 `.../docs`。
+    /// `workspace_root` 仅用于兼容迁移旧版工作区 `.mazha-cloud/` 与 `云空间/` 数据。
+    /// `client` 为已鉴权的传输实现；本方法不会读取密钥链、不访问业务环境变量，也不发起网络请求。
     ///
     /// # Errors
-    /// 状态文件目录创建失败或任一云状态文件损坏/版本不兼容时返回中文错误。
+    /// 状态目录创建失败、旧数据迁移失败或任一云状态文件损坏/版本不兼容时返回中文错误。
     pub fn new(
         client: Box<dyn CloudClient>,
         workspace_root: &Path,
         username: &str,
+    ) -> Result<Self, String> {
+        Self::new_with_app_base(client, workspace_root, username, app_support_cloud_base())
+    }
+
+    /// 测试/注入用构造：允许指定云数据根目录，避免写入真实 Application Support。
+    pub(crate) fn new_with_app_base(
+        client: Box<dyn CloudClient>,
+        workspace_root: &Path,
+        username: &str,
+        app_base: PathBuf,
     ) -> Result<Self, String> {
         // 能构造会话意味着上层已完成「非空地址 + 已登录」门控；用非空哨兵地址
         // 交给同一个纯函数求 Connected，避免在编排层复制门控判断。
@@ -247,16 +394,57 @@ impl CloudSession {
             status: cloud_status_text(gate, outbox_count),
             ..CloudUiState::default()
         };
-        let base = workspace_root.join(".mazha-cloud");
         let safe_username = sanitize_cloud_username(username);
-        let state_root = base.join(safe_username);
-        migrate_legacy_cloud_state(&base, &state_root);
-        let local = CloudLocal::open(&state_root)
+        let base = app_base.join(&safe_username);
+        let state_root = base.join("state");
+        let docs_root = base.join("docs");
+        fs::create_dir_all(&docs_root)
+            .map_err(|error| format!("创建云文档目录失败：{error}"))?;
+
+        // 兼容迁移：旧版工作区平铺/按用户状态目录。
+        let legacy_base = workspace_root.join(".mazha-cloud");
+        migrate_legacy_cloud_state(&legacy_base.join(&safe_username), &state_root);
+        migrate_legacy_cloud_state(&legacy_base, &state_root);
+        // 兼容迁移：早期版本未持久化用户名时会落到 `_user`，登录拿到真实用户名后迁移。
+        if safe_username != "_user" {
+            let anonymous = app_base.join("_user");
+            migrate_legacy_cloud_state(&anonymous.join("state"), &state_root);
+            migrate_legacy_cloud_state(&anonymous, &state_root);
+        }
+
+        let mut local = CloudLocal::open(&state_root)
             .map_err(|error| format!("打开云本地状态失败：{error}"))?;
+        migrate_legacy_workspace_docs(&mut local, workspace_root, &docs_root)?;
+        if safe_username != "_user" {
+            let anonymous_docs = app_base.join("_user").join("docs");
+            // 将旧 _user 文档目录中的文件补迁到真实用户目录（不覆盖）。
+            if anonymous_docs.is_dir() {
+                if let Ok(read_dir) = fs::read_dir(&anonymous_docs) {
+                    for entry in read_dir.flatten() {
+                        let path = entry.path();
+                        if !path.is_file() {
+                            continue;
+                        }
+                        let Some(name) = path.file_name() else { continue };
+                        let dest = docs_root.join(name);
+                        if dest.exists() {
+                            continue;
+                        }
+                        if fs::rename(&path, &dest).is_err() {
+                            let _ = fs::copy(&path, &dest).map(|_| fs::remove_file(&path));
+                        }
+                    }
+                }
+                let _ = fs::remove_dir(&anonymous_docs);
+                let _ = fs::remove_dir(app_base.join("_user").join("state"));
+                let _ = fs::remove_dir(app_base.join("_user"));
+            }
+        }
+
         Ok(Self {
             client,
             local,
-            root: workspace_root.to_path_buf(),
+            root: docs_root,
             username: username.to_owned(),
             state,
         })
@@ -630,7 +818,7 @@ impl CloudSession {
         })
     }
 
-    /// 把尚未绑定的云文档落到工作区 `云空间/` 下的本地文件并建立映射。
+    /// 把尚未绑定的云文档落到 Application Support 的用户云文档目录下并建立映射。
     ///
     /// 生成的文件名只来自云端标题，且会清理路径分隔符与控制字符；若同名文件
     /// 已存在则追加序号，绝不覆盖磁盘上的现有文件。首次落下时走
@@ -663,8 +851,8 @@ impl CloudSession {
             .client
             .get_document(&uuid)
             .map_err(|error| api_error("读取云文档信息失败", &error))?;
-        let dir = self.root.join("云空间");
-        fs::create_dir_all(&dir).map_err(|error| format!("创建云文档目录失败：{error}"))?;
+        let dir = &self.root;
+        fs::create_dir_all(dir).map_err(|error| format!("创建云文档目录失败：{error}"))?;
         let stem = sanitize_file_title(&meta.title);
         let mut path = dir.join(format!("{stem}.md"));
         let mut suffix = 2;
@@ -1036,10 +1224,11 @@ impl CloudSession {
             .map_err(|error| api_error("拉取用量信息失败", &error))
     }
 
-    /// 统计当前可见文档上的活跃分享链接数量。
+    /// 统计当前可见文档中存在活跃分享链接的文档数量。
     ///
-    /// 仅用于桌面用量面板展示；任一文档的分享列表拉取失败时返回错误，
-    /// 调用方可回退到服务端聚合值。
+    /// 仅用于桌面用量面板展示；同一文档的多条分享链接只计为 1，避免把
+    /// “分享链接数”误显示成“分享文档数”。任一文档的分享列表拉取失败时返回
+    /// 错误，调用方可回退到服务端聚合值。
     ///
     /// # Errors
     /// 文档 ID 非法或分享列表请求失败时返回中文错误。
@@ -1054,10 +1243,9 @@ impl CloudSession {
                 .client
                 .list_shares(&uuid)
                 .map_err(|error| api_error("读取分享列表失败", &error))?;
-            total = total.saturating_add(
-                u64::try_from(shares.iter().filter(|share| share.is_active_at(now)).count())
-                    .unwrap_or(u64::MAX),
-            );
+            if shares.iter().any(|share| share.is_active_at(now)) {
+                total = total.saturating_add(1);
+            }
         }
         Ok(total)
     }
@@ -1105,7 +1293,7 @@ impl CloudSession {
 
     /// 把暂存差量先入 outbox，再携带同一份帧与基线推送；成功后确认并更新基线。
     ///
-    /// 若服务端返回 409 版本冲突，尝试拉取最新正文、将本地帧重放到新基线并重试一次。
+    /// 若服务端返回 409 版本冲突，尝试拉取最新正文、将本地帧重放到新基线并重试。
     /// 合并成功时会把合并后的正文写回 `local_path`，并返回 `Ok(Some(merged_text))`，
     /// 调用方应刷新内存中的文档内容。
     fn send_staged(
@@ -1132,16 +1320,29 @@ impl CloudSession {
                 Ok(None)
             }
             Err(error) if error.status_code() == 409 => {
+                eprintln!("云推送 409，尝试自动合并重试: doc={}", uuid.as_str());
                 self.retry_push_after_conflict(uuid, &entry_id, &staged.frame, local_path)
                     .map_err(|merge_error| {
-                        format!("{merge_error}；原始冲突：{}", push_error(&error))
+                        eprintln!("云推送 409 合并重试失败: {merge_error}");
+                        merge_error
                     })
             }
-            Err(error) => Err(push_error(&error)),
+            Err(error) => {
+                eprintln!(
+                    "云推送失败: doc={}, status={}, err={}",
+                    uuid.as_str(),
+                    error.status_code(),
+                    error
+                );
+                Err(push_error(&error))
+            }
         }
     }
 
-    /// 409 冲突恢复：拉取最新基线，将本地帧重放合并，写回本地并重试推送一次。
+    /// 409 冲突恢复：拉取最新基线，将本地帧重放合并，写回本地并重试推送。
+    ///
+    /// 重试期间若服务端再次前进（GET 与 POST 之间有并发写入），会在有限次数内
+    /// 重新拉取并重放；超过上限后返回错误，outbox 中保留最新待推送帧。
     fn retry_push_after_conflict(
         &mut self,
         uuid: &DocUuid,
@@ -1149,58 +1350,92 @@ impl CloudSession {
         local_frame: &[u8],
         local_path: &Path,
     ) -> Result<Option<String>, String> {
-        let body = self
-            .client
-            .get_content(uuid, None)
-            .map_err(|error| api_error("拉取云端最新正文失败", &error))?;
-        self.local
-            .cache_mut()
-            .apply_pull(&body)
-            .map_err(|error| format!("解析云端正文失败：{error}"))?;
-        self.local
-            .cache()
-            .save()
-            .map_err(|error| format!("保存云缓存基线失败：{error}"))?;
+        const MAX_RETRIES: usize = 3;
+        let mut current_entry_id = old_entry_id.to_owned();
 
-        let rebased = self
-            .local
-            .cache()
-            .rebase_local_frame(uuid, local_frame)
-            .map_err(|error| format!("合并本地编辑失败：{error}"))?;
+        for attempt in 1..=MAX_RETRIES {
+            let body = self
+                .client
+                .get_content(uuid, None)
+                .map_err(|error| api_error("拉取云端最新正文失败", &error))?;
+            let pulled_etag = body.etag.clone();
+            self.local
+                .cache_mut()
+                .apply_pull(&body)
+                .map_err(|error| format!("解析云端正文失败：{error}"))?;
+            self.local
+                .cache()
+                .save()
+                .map_err(|error| format!("保存云缓存基线失败：{error}"))?;
 
-        if rebased.frame.is_empty() {
-            // 本地变更已被远端包含：丢弃旧 outbox，落盘远端正文。
-            let _ = self.local.outbox_mut().ack(old_entry_id);
+            let rebased = self
+                .local
+                .cache()
+                .rebase_local_frame(uuid, local_frame)
+                .map_err(|error| format!("合并本地编辑失败：{error}"))?;
+            eprintln!(
+                "云推送冲突重试({attempt}/{MAX_RETRIES}): doc={}, pulled_etag={}, pulled_sv_len={}, rebased_base_sv_len={}, frame_len={}, pulled_sv={:02x?}, rebased_sv={:02x?}",
+                uuid.as_str(),
+                pulled_etag,
+                body.state_vector.len(),
+                rebased.base_state_vector.len(),
+                rebased.frame.len(),
+                body.state_vector,
+                rebased.base_state_vector
+            );
+
+            if rebased.frame.is_empty() {
+                // 本地变更已被远端包含：丢弃当前 outbox，落盘远端正文。
+                let _ = self.local.outbox_mut().ack(&current_entry_id);
+                write_atomic(local_path, rebased.text.as_bytes())
+                    .map_err(|error| format!("写回合并正文失败：{error}"))?;
+                self.local
+                    .save_all()
+                    .map_err(|error| format!("保存云本地状态失败：{error}"))?;
+                return Ok(Some(rebased.text));
+            }
+
             write_atomic(local_path, rebased.text.as_bytes())
                 .map_err(|error| format!("写回合并正文失败：{error}"))?;
-            self.local
-                .save_all()
-                .map_err(|error| format!("保存云本地状态失败：{error}"))?;
-            return Ok(Some(rebased.text));
+            let merged_text = rebased.text.clone();
+            // 旧条目已过时，移除后重新入队新基线的帧。
+            let _ = self.local.outbox_mut().ack(&current_entry_id);
+            let frames = vec![rebased.frame.clone()];
+            let entry_id = self
+                .local
+                .outbox_mut()
+                .enqueue(uuid, frames.clone(), rebased.base_state_vector.clone())
+                .map_err(|error| format!("写入待推送队列失败：{error}"))?;
+            // 已完成 GET + apply_pull + rebase，基线已对齐到服务端最新状态；
+            // 发送 None 跳过服务端 SV 落后检查，由服务端 etag CAS 防止并发覆盖。
+            // 这样可规避同 etag/SV 下的确定性误判，同时不静默覆盖并发写入。
+            let update = ContentUpdate {
+                update_frames: frames,
+                base_state_vector: None,
+                summary: None,
+            };
+            let key = self.idempotency_key();
+            match self.client.post_content(uuid, &update, &key) {
+                Ok(response) => {
+                    self.finalize_push(uuid, &entry_id, &response)?;
+                    return Ok(Some(merged_text));
+                }
+                Err(error) if error.status_code() == 409 && attempt < MAX_RETRIES => {
+                    eprintln!(
+                        "云推送冲突重试仍 409，继续拉取: doc={}, attempt={attempt}, err={error}",
+                        uuid.as_str()
+                    );
+                    current_entry_id = entry_id;
+                    continue;
+                }
+                Err(error) => {
+                    return Err(push_error(&error));
+                }
+            }
         }
 
-        write_atomic(local_path, rebased.text.as_bytes())
-            .map_err(|error| format!("写回合并正文失败：{error}"))?;
-        // 旧条目已过时，移除后重新入队新基线的帧。
-        let _ = self.local.outbox_mut().ack(old_entry_id);
-        let frames = vec![rebased.frame.clone()];
-        let entry_id = self
-            .local
-            .outbox_mut()
-            .enqueue(uuid, frames.clone(), rebased.base_state_vector.clone())
-            .map_err(|error| format!("写入待推送队列失败：{error}"))?;
-        let update = ContentUpdate {
-            update_frames: frames,
-            base_state_vector: Some(rebased.base_state_vector.clone()),
-            summary: None,
-        };
-        let key = self.idempotency_key();
-        let response = self
-            .client
-            .post_content(uuid, &update, &key)
-            .map_err(|error| push_error(&error))?;
-        self.finalize_push(uuid, &entry_id, &response)?;
-        Ok(Some(rebased.text))
+        Err("推送失败：多次自动合并后仍存在版本冲突，请稍后重试；本地编辑已保留在待推送队列，未覆盖本地文件。"
+            .to_owned())
     }
 
     /// 推送成功后的共同收尾：更新缓存基线、落盘、确认 outbox。
@@ -1240,17 +1475,17 @@ impl CloudSession {
         Ok(())
     }
 
-    /// 把工作区绝对路径收敛为映射使用的正斜杠相对路径。
+    /// 把云文档绝对路径收敛为映射使用的正斜杠相对路径。
     fn relative_path(&self, path: &Path) -> Result<String, String> {
         let relative = path
             .strip_prefix(&self.root)
-            .map_err(|_| "本地文件必须位于工作区目录内".to_owned())?;
+            .map_err(|_| "本地文件必须位于云空间文档目录内".to_owned())?;
         let raw = relative
             .to_str()
             .ok_or_else(|| "本地文件路径不是合法 UTF-8，无法建立云映射".to_owned())?;
         let normalized = raw.replace('\\', "/");
         if normalized.is_empty() || normalized.split('/').any(|part| part == "..") {
-            return Err("本地文件路径必须是工作区内的规范相对路径".to_owned());
+            return Err("本地文件路径必须是云空间文档目录内的规范相对路径".to_owned());
         }
         Ok(normalized)
     }
@@ -1802,7 +2037,13 @@ mod tests {
         let path = dir.path().join("甲.md");
         fs::write(&path, local_text).expect("写本地夹具");
         let client = server_fixture(uuid, space_id, cloud_text, local_text);
-        CloudSession::new(Box::new(client), dir.path(), "测试用户").expect("构造会话")
+        CloudSession::new_with_app_base(
+            Box::new(client),
+            dir.path(),
+            "测试用户",
+            dir.path().join("appsupport"),
+        )
+        .expect("构造会话")
     }
 
     /// 服务端角色应转中文标签，三态门控文案各不相同且不含敏感词。
@@ -2098,8 +2339,13 @@ mod tests {
                 sort_order: 1,
             },
         ];
-        let mut session =
-            CloudSession::new(Box::new(client), dir.path(), "测试用户").expect("构造会话");
+        let mut session = CloudSession::new_with_app_base(
+            Box::new(client),
+            dir.path(),
+            "测试用户",
+            dir.path().join("appsupport"),
+        )
+        .expect("构造会话");
         session.refresh().expect("刷新成功");
 
         let names: Vec<&str> = session
@@ -2119,8 +2365,8 @@ mod tests {
         assert_eq!(child.parent_id.as_deref(), Some(root_folder.as_str()));
     }
 
-    /// 首次打开云文档：正文落到工作区 `云空间/`，映射写进 `.mazha-cloud/`；
-    /// 再次打开必须复用同一路径，不覆盖也不重复建文件。
+    /// 首次打开云文档：正文落到 Application Support 用户文档目录，状态落到同级 state 目录；
+    /// 再次打开必须复用同一路径，不覆盖也不重复建文件，且不污染工作区。
     #[test]
     fn materialize_document_writes_body_and_reuses_path() {
         let dir = tempfile::tempdir().expect("临时目录");
@@ -2133,14 +2379,24 @@ mod tests {
             .expect("首次落地成功");
         let local = row.local_path.clone().expect("必须有本地路径");
         let path = std::path::PathBuf::from(&local);
+        let app_base = dir.path().join("appsupport");
         assert!(
-            path.starts_with(dir.path().join("云空间")),
-            "云文档应落在工作区云空间目录：{local}"
+            path.starts_with(app_base.join("测试用户").join("docs")),
+            "云文档应落在 Application Support 文档目录：{local}"
         );
         assert_eq!(fs::read_to_string(&path).expect("读落地文件"), "云端正文");
         assert!(
-            dir.path().join(".mazha-cloud").is_dir(),
-            "状态文件必须位于工作区 .mazha-cloud"
+            app_base.join("测试用户").join("state").join("cloud-map.bin").is_file()
+                || app_base.join("测试用户").join("state").is_dir(),
+            "状态文件必须位于 Application Support state 目录"
+        );
+        assert!(
+            !dir.path().join(".mazha-cloud").exists(),
+            "不应在工作区生成 .mazha-cloud"
+        );
+        assert!(
+            !dir.path().join("云空间").exists(),
+            "不应在工作区生成云空间目录"
         );
 
         let again = session

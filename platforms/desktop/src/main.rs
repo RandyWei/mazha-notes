@@ -2976,8 +2976,9 @@ fn init_cloud_session(settings: &Settings, workspace_root: Option<&Path>) -> Opt
     let store = CloudTokenStore::new("icu.bughub.app.mazha");
     let token = store.load()?;
     let client = HttpClient::new(settings.cloud_server_url.clone()).with_token(token);
-    // 云状态文件固定放在工作区的 `.mazha-cloud/`；Local-only 分支在上面已返回，
-    // 不构造会话、不读令牌、也不产生任何云状态目录。
+    // 云状态与落盘文档统一放在 Application Support；workspace_root 仅用于迁移旧版
+    // 工作区 `.mazha-cloud/` 与 `云空间/` 数据。Local-only 分支在上面已返回，不构造会话、
+    // 不读令牌、也不产生任何云状态目录。
     let root = workspace_root
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
@@ -3974,6 +3975,13 @@ impl DocView {
                         self.cloud_login_dialog.open = false;
                         self.cloud_login_dialog.password.clear();
                         self.cloud_login_dialog.error.clear();
+                        // 持久化登录用户名（仅用户名，不含令牌/密码），用于下次启动定位同一用户云缓存。
+                        if self.settings.cloud_username != username {
+                            self.settings.cloud_username = username.clone();
+                            if let Err(error) = self.settings.save() {
+                                eprintln!("保存云用户名失败：{error}");
+                            }
+                        }
                         // 登录成功后才启动轮询与摘要刷新；Local-only/未登录不会走到这里。
                         self.start_cloud_auto_refresh(cx);
                         self.refresh_cloud_summary(cx);
