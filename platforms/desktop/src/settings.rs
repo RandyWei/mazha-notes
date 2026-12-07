@@ -117,10 +117,7 @@ impl Settings {
     pub fn load() -> Self {
         let mut settings = settings_path()
             .and_then(|path| std::fs::read(path).ok())
-            .or_else(|| {
-                legacy_settings_path()
-                    .and_then(|path| std::fs::read(path).ok())
-            })
+            .or_else(|| legacy_settings_path().and_then(|path| std::fs::read(path).ok()))
             .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
             .unwrap_or_default();
         settings.normalize();

@@ -211,7 +211,9 @@ fn app_support_cloud_base() -> PathBuf {
         #[cfg(not(target_os = "macos"))]
         {
             if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-                return PathBuf::from(xdg).join("icu.bughub.app.mazha").join("cloud");
+                return PathBuf::from(xdg)
+                    .join("icu.bughub.app.mazha")
+                    .join("cloud");
             }
             return home
                 .join(".local")
@@ -301,30 +303,30 @@ fn migrate_legacy_workspace_docs(
             } else {
                 None
             };
-            if let Some(source) = source {
-                if fs::rename(&source, &new_path).is_err() {
-                    if fs::copy(&source, &new_path).is_ok() {
-                        let _ = fs::remove_file(&source);
-                    }
-                }
+            // 改名失败时退化为复制 + 删源；三步都成功才清理源文件。
+            if let Some(source) = source
+                && fs::rename(&source, &new_path).is_err()
+                && fs::copy(&source, &new_path).is_ok()
+            {
+                let _ = fs::remove_file(&source);
             }
         }
 
         if new_rel != rel {
             // 仅当新路径可用或旧路径已不存在时改写映射，避免把映射指向不存在文件。
-            if new_path.exists() || !workspace_root.join(&rel).exists() {
-                if local.map().path_for(&uuid).as_deref() == Some(rel.as_str()) {
-                    let _ = local.map_mut().unbind(&uuid);
-                    // 若目标相对路径被其他映射占用，保留原映射。
-                    if local.map().doc_uuid_for(&new_rel).is_none() {
-                        if local.map_mut().bind(&new_rel, uuid.clone()).is_ok() {
-                            changed = true;
-                        } else {
-                            let _ = local.map_mut().bind(&rel, uuid);
-                        }
+            if (new_path.exists() || !workspace_root.join(&rel).exists())
+                && local.map().path_for(&uuid).as_deref() == Some(rel.as_str())
+            {
+                let _ = local.map_mut().unbind(&uuid);
+                // 若目标相对路径被其他映射占用，保留原映射。
+                if local.map().doc_uuid_for(&new_rel).is_none() {
+                    if local.map_mut().bind(&new_rel, uuid.clone()).is_ok() {
+                        changed = true;
                     } else {
                         let _ = local.map_mut().bind(&rel, uuid);
                     }
+                } else {
+                    let _ = local.map_mut().bind(&rel, uuid);
                 }
             }
         }
@@ -338,7 +340,9 @@ fn migrate_legacy_workspace_docs(
                 if !path.is_file() {
                     continue;
                 }
-                let Some(name) = path.file_name() else { continue };
+                let Some(name) = path.file_name() else {
+                    continue;
+                };
                 let dest = docs_root.join(name);
                 if dest.exists() {
                     continue;
@@ -398,8 +402,7 @@ impl CloudSession {
         let base = app_base.join(&safe_username);
         let state_root = base.join("state");
         let docs_root = base.join("docs");
-        fs::create_dir_all(&docs_root)
-            .map_err(|error| format!("创建云文档目录失败：{error}"))?;
+        fs::create_dir_all(&docs_root).map_err(|error| format!("创建云文档目录失败：{error}"))?;
 
         // 兼容迁移：旧版工作区平铺/按用户状态目录。
         let legacy_base = workspace_root.join(".mazha-cloud");
@@ -425,7 +428,9 @@ impl CloudSession {
                         if !path.is_file() {
                             continue;
                         }
-                        let Some(name) = path.file_name() else { continue };
+                        let Some(name) = path.file_name() else {
+                            continue;
+                        };
                         let dest = docs_root.join(name);
                         if dest.exists() {
                             continue;
@@ -616,8 +621,12 @@ impl CloudSession {
         self.client
             .delete_space(&space, &self.idempotency_key())
             .map_err(|error| api_error("删除知识库失败", &error))?;
-        self.state.spaces.retain(|row| row.space_id != space.as_str());
-        self.state.folders.retain(|row| row.space_id != space.as_str());
+        self.state
+            .spaces
+            .retain(|row| row.space_id != space.as_str());
+        self.state
+            .folders
+            .retain(|row| row.space_id != space.as_str());
         self.state
             .documents
             .retain(|row| row.space_id != space.as_str());
@@ -1673,6 +1682,7 @@ fn mix64(value: u64) -> u64 {
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use mazha_cloud_api::{
@@ -2026,6 +2036,18 @@ mod tests {
         }
     }
 
+    /// 测试夹具在 Application Support 用户文档目录下的本地文件路径。
+    ///
+    /// 云文档必须位于 `.../cloud/<用户名>/docs` 内，工作区根只用于兼容迁移，
+    /// 因此所有绑定/推送夹具都要写进这个目录。
+    fn fixture_path(dir: &TempDir) -> PathBuf {
+        dir.path()
+            .join("appsupport")
+            .join("测试用户")
+            .join("docs")
+            .join("甲.md")
+    }
+
     /// 用夹具与临时工作区造一个会话；本地文件写入 `local_text`。
     fn session_with(
         dir: &TempDir,
@@ -2034,7 +2056,10 @@ mod tests {
         cloud_text: &str,
         local_text: &str,
     ) -> CloudSession {
-        let path = dir.path().join("甲.md");
+        let path = fixture_path(dir);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("创建夹具目录");
+        }
         fs::write(&path, local_text).expect("写本地夹具");
         let client = server_fixture(uuid, space_id, cloud_text, local_text);
         CloudSession::new_with_app_base(
@@ -2071,7 +2096,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("临时目录");
         let uuid = DocUuid::new("doc-导入").expect("合法 ID");
         let space = SpaceId::new("space-甲").expect("合法 ID");
-        let path = dir.path().join("甲.md");
+        let path = fixture_path(&dir);
         let mut session = session_with(&dir, &uuid, &space, "云端正文", "本地正文");
 
         let row = session
@@ -2104,7 +2129,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("临时目录");
         let uuid = DocUuid::new("doc-采用").expect("合法 ID");
         let space = SpaceId::new("space-甲").expect("合法 ID");
-        let path = dir.path().join("甲.md");
+        let path = fixture_path(&dir);
         let mut session = session_with(&dir, &uuid, &space, "云端正文", "本地正文");
 
         session
@@ -2121,7 +2146,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("临时目录");
         let uuid = DocUuid::new("doc-副本").expect("合法 ID");
         let space = SpaceId::new("space-甲").expect("合法 ID");
-        let path = dir.path().join("甲.md");
+        let path = fixture_path(&dir);
         let mut session = session_with(&dir, &uuid, &space, "云端正文", "本地正文");
 
         session
@@ -2129,7 +2154,7 @@ mod tests {
             .expect("首绑定成功");
 
         assert_eq!(fs::read_to_string(&path).expect("读本地文件"), "本地正文");
-        let copy = dir.path().join("甲.云端副本.md");
+        let copy = fixture_path(&dir).with_file_name("甲.云端副本.md");
         assert_eq!(fs::read_to_string(copy).expect("读副本"), "云端正文");
         assert_eq!(session.local.outbox().len(), 0);
     }
@@ -2140,7 +2165,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("临时目录");
         let uuid = DocUuid::new("doc-拉取").expect("合法 ID");
         let space = SpaceId::new("space-甲").expect("合法 ID");
-        let path = dir.path().join("甲.md");
+        let path = fixture_path(&dir);
         let mut session = session_with(&dir, &uuid, &space, "云端正文", "本地正文");
 
         assert!(session.pull(uuid.as_str(), &path).expect("首次拉取"));
@@ -2161,7 +2186,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("临时目录");
         let uuid = DocUuid::new("doc-空帧").expect("合法 ID");
         let space = SpaceId::new("space-甲").expect("合法 ID");
-        let path = dir.path().join("甲.md");
+        let path = fixture_path(&dir);
         let mut session = session_with(&dir, &uuid, &space, "云端正文", "本地正文");
         session.pull(uuid.as_str(), &path).expect("建立云端基线");
 
@@ -2175,7 +2200,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("临时目录");
         let uuid = DocUuid::new("doc-失败").expect("合法 ID");
         let space = SpaceId::new("space-甲").expect("合法 ID");
-        let path = dir.path().join("甲.md");
+        let path = fixture_path(&dir);
         let mut session = session_with(&dir, &uuid, &space, "云端正文", "本地正文");
         session.pull(uuid.as_str(), &path).expect("建立云端基线");
         fs::write(&path, "本地新编辑").expect("模拟编辑");
@@ -2225,7 +2250,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("临时目录");
         let uuid = DocUuid::new("doc-排序").expect("合法 ID");
         let space = SpaceId::new("space-甲").expect("合法 ID");
-        let path = dir.path().join("甲.md");
+        let path = fixture_path(&dir);
         let mut session = session_with(&dir, &uuid, &space, "云端正文", "本地正文");
         session
             .bind_document(&path, uuid.as_str(), BindingDecision::ImportLocal)
@@ -2386,7 +2411,11 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).expect("读落地文件"), "云端正文");
         assert!(
-            app_base.join("测试用户").join("state").join("cloud-map.bin").is_file()
+            app_base
+                .join("测试用户")
+                .join("state")
+                .join("cloud-map.bin")
+                .is_file()
                 || app_base.join("测试用户").join("state").is_dir(),
             "状态文件必须位于 Application Support state 目录"
         );

@@ -4254,9 +4254,10 @@ impl DocView {
             CloudPromptKind::NewDocument { .. } => {
                 ("新建云文档", "输入文档标题；创建后可打开并编辑正文。")
             }
-            CloudPromptKind::RenameSpace { .. } => {
-                ("重命名知识库", "只修改名称，知识库内文档与分享链接保持不变。")
-            }
+            CloudPromptKind::RenameSpace { .. } => (
+                "重命名知识库",
+                "只修改名称，知识库内文档与分享链接保持不变。",
+            ),
             CloudPromptKind::RenameFolder { .. } => {
                 ("重命名文件夹", "只修改云端名称，不移动、不重建文件夹。")
             }
@@ -4482,9 +4483,9 @@ impl DocView {
             return;
         };
         let result = match (&target, self.cloud_session.as_mut()) {
-            (CloudTreeTarget::Space { space_id }, Some(session)) => session
-                .delete_space(space_id)
-                .map(|()| "已删除知识库"),
+            (CloudTreeTarget::Space { space_id }, Some(session)) => {
+                session.delete_space(space_id).map(|()| "已删除知识库")
+            }
             (CloudTreeTarget::Folder { folder_id, .. }, Some(session)) => {
                 session.delete_folder(folder_id).map(|()| "已删除云文件夹")
             }
@@ -4521,10 +4522,10 @@ impl DocView {
         match session.usage_report() {
             Ok(report) => {
                 let spaces = u64::try_from(session.state().spaces.len()).unwrap_or(report.spaces);
-                let documents = u64::try_from(session.state().documents.len())
-                    .unwrap_or(report.documents);
-                let trash_entries = u64::try_from(self.cloud_trash_rows.len())
-                    .unwrap_or(report.trash_entries);
+                let documents =
+                    u64::try_from(session.state().documents.len()).unwrap_or(report.documents);
+                let trash_entries =
+                    u64::try_from(self.cloud_trash_rows.len()).unwrap_or(report.trash_entries);
                 let shares = session.visible_share_count().unwrap_or(report.shares);
                 self.cloud_usage = CloudSession::format_usage_report(
                     spaces,
@@ -4708,8 +4709,7 @@ impl DocView {
                     || self.read_failed
                     || should_block_save(self.external_change.as_ref());
                 if blocked {
-                    self.cloud_notice =
-                        "已回滚云端版本；本地有未保存改动，未自动拉取。".to_owned();
+                    self.cloud_notice = "已回滚云端版本；本地有未保存改动，未自动拉取。".to_owned();
                     self.refresh_cloud_summary(cx);
                     return;
                 }
@@ -4722,7 +4722,9 @@ impl DocView {
                     .cloud_session
                     .as_mut()
                     .map(|session| session.pull(&doc_uuid, &path));
-                let pulled = pull.as_ref().is_some_and(|result| matches!(result, Ok(true)));
+                let pulled = pull
+                    .as_ref()
+                    .is_some_and(|result| matches!(result, Ok(true)));
                 self.cloud_notice = match pull {
                     Some(Ok(true)) => "已回滚并拉取云端历史版本".to_owned(),
                     Some(Ok(false)) => "已回滚云端版本".to_owned(),
@@ -4786,7 +4788,9 @@ impl DocView {
                 .iter()
                 .find(|doc| doc.doc_uuid == uuid)
                 .map_or_else(String::new, |doc| doc.title.clone());
-            session.remote_changed(&uuid).map(|changed| (changed, title))
+            session
+                .remote_changed(&uuid)
+                .map(|changed| (changed, title))
         };
         match result {
             Ok((true, title)) => {
@@ -7395,8 +7399,8 @@ impl DocView {
                 };
                 self.cloud_notice = match session.usage_report() {
                     Ok(report) => {
-                        let spaces = u64::try_from(session.state().spaces.len())
-                            .unwrap_or(report.spaces);
+                        let spaces =
+                            u64::try_from(session.state().spaces.len()).unwrap_or(report.spaces);
                         let documents = u64::try_from(session.state().documents.len())
                             .unwrap_or(report.documents);
                         let trash_entries = u64::try_from(self.cloud_trash_rows.len())
@@ -7731,9 +7735,7 @@ impl DocView {
         if let Ok(text) = std::fs::read_to_string(&full) {
             self.tabs.push(Tab::new(text, Some(full.clone())));
             self.activate_tab(self.tabs.len() - 1, cx);
-            if sync_tree
-                && let Some(parent) = full.parent()
-            {
+            if sync_tree && let Some(parent) = full.parent() {
                 let current_root = self.workspace_root.clone();
                 let inside_current = current_root
                     .as_ref()
@@ -7787,9 +7789,7 @@ impl DocView {
         }
         let path_for_task = path;
         self.cloud_auto_save_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_secs(2))
-                .await;
+            cx.background_executor().timer(Duration::from_secs(2)).await;
             let _ = this.update(cx, |view, cx| {
                 view.auto_save_cloud_bound(&path_for_task, cx);
             });
@@ -7979,12 +7979,10 @@ impl DocView {
                         }
                         Ok(Some(merged)) => {
                             self.reload_watch_tab(WatchTarget::Active, &path, &merged);
-                            self.cloud_notice =
-                                "本地已保存，已自动合并云端更新并推送".to_owned();
+                            self.cloud_notice = "本地已保存，已自动合并云端更新并推送".to_owned();
                         }
                         Err(error) => {
-                            self.cloud_notice =
-                                format!("本地已保存，云推送待重试：{error}");
+                            self.cloud_notice = format!("本地已保存，云推送待重试：{error}");
                         }
                     }
                 } else if self.cloud_session.is_some() {
@@ -9673,9 +9671,7 @@ impl Render for DocView {
                 let summary = row.summary.clone();
                 list.push(
                     div()
-                        .id(gpui::ElementId::Name(
-                            format!("cloud-rev-{index}").into(),
-                        ))
+                        .id(gpui::ElementId::Name(format!("cloud-rev-{index}").into()))
                         .px_2()
                         .py_1()
                         .cursor_pointer()
@@ -9692,12 +9688,7 @@ impl Render for DocView {
                                 .justify_between()
                                 .gap_2()
                                 .child(div().text_sm().child(time))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.muted)
-                                        .child(meta),
-                                ),
+                                .child(div().text_xs().text_color(palette.muted).child(meta)),
                         )
                         .when(!summary.is_empty(), |d| {
                             d.child(div().text_xs().text_color(palette.muted).child(summary))
@@ -9746,16 +9737,12 @@ impl Render for DocView {
                         .border_color(palette.border)
                         .bg(palette.background)
                         .text_xs()
-                        .child(
-                            div()
-                                .text_color(palette.muted)
-                                .child(format!(
-                                    "{} · {} · {} 字节",
-                                    format_revision_time(row.created_at),
-                                    row.author,
-                                    row.size_bytes
-                                )),
-                        )
+                        .child(div().text_color(palette.muted).child(format!(
+                            "{} · {} · {} 字节",
+                            format_revision_time(row.created_at),
+                            row.author,
+                            row.size_bytes
+                        )))
                         .child(div().child(summary))
                         .into_any_element(),
                 );
@@ -10215,7 +10202,12 @@ impl Render for DocView {
                                         if let Some(target) =
                                             view.cloud_menu_target_for_path(&full_menu)
                                         {
-                                            view.open_cloud_menu(target, event.position, window, cx);
+                                            view.open_cloud_menu(
+                                                target,
+                                                event.position,
+                                                window,
+                                                cx,
+                                            );
                                         }
                                     }),
                                 )
@@ -10550,13 +10542,11 @@ impl Render for DocView {
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
-                                    .child(
-                                        div().flex_1().min_w(px(0.)).truncate().child(format!(
-                                            "{}（{}）",
-                                            row.title,
-                                            cloud_entity_type_label(&row.entity_type)
-                                        )),
-                                    )
+                                    .child(div().flex_1().min_w(px(0.)).truncate().child(format!(
+                                        "{}（{}）",
+                                        row.title,
+                                        cloud_entity_type_label(&row.entity_type)
+                                    )))
                                     .child(
                                         div()
                                             .id(gpui::ElementId::Name(
@@ -10875,9 +10865,10 @@ impl Render for DocView {
                 .into_any_element(),
         );
         // 文档历史入口只在“当前文件已绑定云文档”时出现在标签栏右侧。
-        let history_bound = self.cloud_session.as_ref().is_some_and(|session| {
-            cloud_uuid_for_path(session, self.path.as_deref()).is_some()
-        });
+        let history_bound = self
+            .cloud_session
+            .as_ref()
+            .is_some_and(|session| cloud_uuid_for_path(session, self.path.as_deref()).is_some());
         let mut tabbar = h_flex()
             .id("tabbar")
             .w_full()
@@ -10888,24 +10879,22 @@ impl Render for DocView {
             .bg(palette.subtle)
             .children(tbc);
         if history_bound {
-            tabbar = tabbar
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .id("doc-history")
-                        .flex_none()
-                        .px_2()
-                        .py_0p5()
-                        .text_xs()
-                        .cursor_pointer()
-                        .text_color(palette.muted)
-                        .hover(|d| d.text_color(palette.foreground))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|view, _ev, _w, cx| view.open_cloud_history(cx)),
-                        )
-                        .child("历史"),
-                );
+            tabbar = tabbar.child(div().flex_1()).child(
+                div()
+                    .id("doc-history")
+                    .flex_none()
+                    .px_2()
+                    .py_0p5()
+                    .text_xs()
+                    .cursor_pointer()
+                    .text_color(palette.muted)
+                    .hover(|d| d.text_color(palette.foreground))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _ev, _w, cx| view.open_cloud_history(cx)),
+                    )
+                    .child("历史"),
+            );
         }
         let tabbar_el = tabbar;
         // D92：外部变更横幅（非模态），常驻标签栏下方直到用户显式选择。
